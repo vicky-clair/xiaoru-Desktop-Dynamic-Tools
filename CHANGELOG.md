@@ -2,6 +2,13 @@
 
 All notable changes to **Xiaoru Desktop Dynamic Tools** are documented in this file.
 
+## [0.5.0] - 2026-11-29
+
+### Added
+- **原生硬件解码动态视频壁纸引擎（`video_wallpaper.rs`）**：基于 Windows Media Foundation `IMFMediaEngine` 与标准 `WorkerW` 桌面底层挂载（兼容 Windows 10 与 Windows 11 24H2），支持直接导入并循环播放 `.mp4 / .m4v / .mov / .wmv / .mkv / .webm` 动态壁纸，零外部解码库依赖。
+- **智能动态壁纸目录导入**：扫描包含视频壁纸的子目录（如第三方动态壁纸库）时自动过滤附带的 `thumb_img.webp` / `preview.*` 低清缩略图；支持静态图与 `.mp4` 混合轮播及多显示器「全部同步 / 每屏独立 / 跨屏拼接 / 仅主屏」策略。
+- **零侵入回退与全屏节能**：切换回任意静态图片或退出程序时立即销毁视频子窗口并刷新桌面，完全不影响原有静态壁纸功能；全屏游戏/视频时同步自动暂停硬件视频解码。
+
 ## [0.4.2] - 2026-11-29
 
 ### Fixed

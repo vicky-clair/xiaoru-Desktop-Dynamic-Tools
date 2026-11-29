@@ -1,6 +1,6 @@
 [package]
 name = "xiaoru-desktop-dynamic-tools"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 多屏壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
 
@@ -32,16 +32,22 @@ raw-window-handle = "0.6"
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ]
+
+[dependencies.windows-core]
+version = "0.58"
 
 [build-dependencies]
 winresource = "0.1"

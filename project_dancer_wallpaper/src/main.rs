@@ -17,6 +17,7 @@ mod panel;
 mod renderer;
 mod state;
 mod tray;
+mod video_wallpaper;
 mod wallpaper;
 
 use crate::audio::AudioPlayer;
@@ -34,9 +35,10 @@ use crate::panel::{PanelTelemetry, PreloadedFonts, TrayPanel, preload_cjk_fonts_
 use crate::renderer::{DancerRenderer, GpuContext};
 use crate::state::{AppConfig, AssetCatalog, is_likely_prop_dcz, scan_sibling_audio_files};
 use crate::tray::{TrayController, UserEvent};
+use crate::video_wallpaper::VideoWallpaperManager;
 use crate::wallpaper::{
     MonitorWallpaperMode, WallpaperPlaylist, apply_os_wallpapers, desktop_monitor_count,
-    scan_wallpaper_sources,
+    is_video_wallpaper, scan_wallpaper_sources,
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -80,6 +82,7 @@ struct App {
 
     playlist: WallpaperPlaylist,
     current_monitor_wallpapers: Vec<PathBuf>,
+    video_wallpaper: VideoWallpaperManager,
     scanning_wallpapers: bool,
     next_slide_at: Option<Instant>,
 
@@ -165,6 +168,7 @@ impl App {
             font_preload,
             playlist: WallpaperPlaylist::new(),
             current_monitor_wallpapers: Vec::new(),
+            video_wallpaper: VideoWallpaperManager::new(),
             scanning_wallpapers: false,
             next_slide_at,
             frame_f: 0.0,
@@ -397,23 +401,75 @@ impl App {
     }
 
     fn apply_wallpapers_batch(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         let cache = AppConfig::data_dir().join("wallpapers");
         let mode = self.cfg.wallpaper_monitor_mode;
         let lang = self.cfg.ui_lang;
-        match apply_os_wallpapers(&paths, self.cfg.wallpaper_fit, mode, &cache) {
-            Ok(applied) => {
+        let has_video = paths.iter().any(|p| is_video_wallpaper(p));
+
+        if !has_video {
+            // 纯静态壁纸：先关闭动态视频层，100% 走原有官方 IDesktopWallpaper 流程，零影响
+            self.video_wallpaper.stop_all();
+            match apply_os_wallpapers(&paths, self.cfg.wallpaper_fit, mode, &cache) {
+                Ok(applied) => {
+                    self.current_monitor_wallpapers = paths.clone();
+                    if let Err(e) = self.cfg.push_wallpaper_history(applied.clone()) {
+                        self.set_error_toast(i18n::fmt_save_failed(lang, &e));
+                        return;
+                    }
+                    let msg = if mode == MonitorWallpaperMode::PerMonitor && paths.len() > 1 {
+                        i18n::fmt_wp_multi_applied(lang, paths.len())
+                    } else {
+                        let name = applied
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Wallpaper");
+                        i18n::fmt_wp_applied(lang, name)
+                    };
+                    self.set_toast(msg);
+                }
+                Err(e) => self.set_error_toast(e),
+            }
+            return;
+        }
+
+        // 含动态视频壁纸（.mp4 等）：按多屏策略分发；若混合静态图则先应用静态层，再在对应屏挂载硬件解码视频层
+        self.monitors = enumerate_monitors();
+        let all_assigns = VideoWallpaperManager::build_assignments(&paths, mode, &self.monitors);
+        let static_paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !is_video_wallpaper(p))
+            .cloned()
+            .collect();
+        if !static_paths.is_empty() {
+            let _ = apply_os_wallpapers(&static_paths, self.cfg.wallpaper_fit, mode, &cache);
+        }
+
+        let video_assigns: Vec<((i32, i32, i32, i32), PathBuf)> = all_assigns
+            .into_iter()
+            .filter(|(_, p)| is_video_wallpaper(p))
+            .collect();
+
+        match self
+            .video_wallpaper
+            .apply_slots(&video_assigns, self.fullscreen_auto_paused)
+        {
+            Ok(()) => {
                 self.current_monitor_wallpapers = paths.clone();
-                if let Err(e) = self.cfg.push_wallpaper_history(applied.clone()) {
+                let first = paths[0].clone();
+                if let Err(e) = self.cfg.push_wallpaper_history(first.clone()) {
                     self.set_error_toast(i18n::fmt_save_failed(lang, &e));
                     return;
                 }
-                let msg = if mode == MonitorWallpaperMode::PerMonitor && paths.len() > 1 {
-                    i18n::fmt_wp_multi_applied(lang, paths.len())
+                let msg = if mode == MonitorWallpaperMode::PerMonitor && video_assigns.len() > 1 {
+                    i18n::fmt_wp_multi_applied(lang, video_assigns.len())
                 } else {
-                    let name = applied
+                    let name = first
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("Wallpaper");
+                        .unwrap_or("Video Wallpaper");
                     i18n::fmt_wp_applied(lang, name)
                 };
                 self.set_toast(msg);
@@ -611,7 +667,7 @@ impl App {
                     filter,
                     &[
                         "jpg", "jpeg", "png", "bmp", "webp", "gif", "tif", "tiff", "heic", "heif",
-                        "avif",
+                        "avif", "mp4", "m4v", "mov", "wmv", "mkv", "webm",
                     ],
                 )
                 .pick_files()
@@ -952,6 +1008,14 @@ impl ApplicationHandler<UserEvent> for App {
             self.load_sequence_path(seq_path, true);
         }
 
+        // 若上次保存的壁纸为动态视频（.mp4 等），启动后自动恢复播放
+        if let Some(wp) = self.cfg.current_wallpaper.clone()
+            && is_video_wallpaper(&wp)
+            && wp.exists()
+        {
+            self.apply_wallpapers_batch(vec![wp]);
+        }
+
         self.render_dancer_now();
     }
 
@@ -1065,6 +1129,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.finish_file_dialog();
             }
             UserEvent::Quit => {
+                self.video_wallpaper.stop_all();
                 self.audio.stop();
                 let _ = self.cfg.save();
                 event_loop.exit();
@@ -1321,6 +1386,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.save_config();
                     }
                     if actions.quit_app {
+                        self.video_wallpaper.stop_all();
                         self.audio.stop();
                         let _ = self.cfg.save();
                         event_loop.exit();
@@ -1349,6 +1415,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cfg.auto_pause_fullscreen && is_fullscreen_app_active();
             if prev_fs != self.fullscreen_auto_paused {
                 self.sync_audio_state();
+                if self.video_wallpaper.is_active() {
+                    self.video_wallpaper.set_paused(self.fullscreen_auto_paused);
+                }
             }
 
             if self.cfg.slideshow_enabled && !self.playlist.is_empty() {

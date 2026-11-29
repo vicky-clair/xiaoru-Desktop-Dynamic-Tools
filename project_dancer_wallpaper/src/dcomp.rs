@@ -65,10 +65,11 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// 已连接显示器的工作区几何信息。
+/// 已连接显示器的完整屏幕与工作区几何信息。
 #[derive(Debug, Clone)]
 pub struct DisplayMonitor {
     pub index: usize,
+    pub monitor: RECT,
     pub work: RECT,
     pub is_primary: bool,
 }
@@ -91,19 +92,19 @@ pub fn enumerate_monitors() -> Vec<DisplayMonitor> {
         _rect: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let list = unsafe { &mut *(data.0 as *mut Vec<(RECT, bool)>) };
+        let list = unsafe { &mut *(data.0 as *mut Vec<(RECT, RECT, bool)>) };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
             let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            list.push((mi.rcWork, is_primary));
+            list.push((mi.rcMonitor, mi.rcWork, is_primary));
         }
         BOOL(1)
     }
 
-    let mut raw: Vec<(RECT, bool)> = Vec::new();
+    let mut raw: Vec<(RECT, RECT, bool)> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             HDC::default(),
@@ -115,7 +116,7 @@ pub fn enumerate_monitors() -> Vec<DisplayMonitor> {
 
     // 主屏排首位，其余按从左到右、从上到下排序
     raw.sort_by(|a, b| {
-        b.1.cmp(&a.1)
+        b.2.cmp(&a.2)
             .then_with(|| a.0.left.cmp(&b.0.left))
             .then_with(|| a.0.top.cmp(&b.0.top))
     });
@@ -123,13 +124,14 @@ pub fn enumerate_monitors() -> Vec<DisplayMonitor> {
     if raw.is_empty()
         && let Some(work) = primary_work_area()
     {
-        raw.push((work, true));
+        raw.push((work, work, true));
     }
 
     raw.into_iter()
         .enumerate()
-        .map(|(index, (work, is_primary))| DisplayMonitor {
+        .map(|(index, (monitor, work, is_primary))| DisplayMonitor {
             index,
+            monitor,
             work,
             is_primary,
         })

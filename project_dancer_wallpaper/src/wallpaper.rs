@@ -101,7 +101,7 @@ impl MonitorWallpaperMode {
     }
 }
 
-/// 判断文件扩展名是否为受支持的壁纸格式（涵盖常见静态图、GIF 动图及 HEIC/AVIF）。
+/// 判断文件扩展名是否为受支持的静态壁纸图片格式（涵盖常见静态图、GIF 及 HEIC/AVIF）。
 pub fn is_supported_image(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -123,13 +123,40 @@ pub fn is_supported_image(path: &Path) -> bool {
         })
 }
 
-/// 递归扫描壁纸目录与显式文件，返回去重有序路径索引（1 万张图约仅占 1 MB 内存）。
+/// 判断文件扩展名是否为受支持的动态视频壁纸格式（Windows Media Foundation 硬件解码）。
+pub fn is_video_wallpaper(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "m4v" | "mov" | "wmv" | "mkv" | "webm"
+            )
+        })
+}
+
+/// 判断文件是否为受支持的壁纸（静态图片或动态视频）。
+pub fn is_supported_wallpaper(path: &Path) -> bool {
+    is_supported_image(path) || is_video_wallpaper(path)
+}
+
+/// 判断图片是否为动态壁纸目录附带的低清缩略图（如 `iTop Easy Desktop` 的 `thumb_img.webp`）。
+fn is_video_companion_thumbnail(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    lower == "thumb_img" || lower == "thumb" || lower == "thumbnail" || lower == "preview"
+}
+
+/// 递归扫描壁纸目录与显式文件，返回去重有序路径索引（1 万条约仅占 1 MB 内存）。
+/// 当某子目录内包含动态视频壁纸（`.mp4` 等）时，自动过滤同目录的 `thumb_img.webp` 缩略图，避免低清预览图混入轮播。
 pub fn scan_wallpaper_sources(folders: &[PathBuf], files: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<PathBuf> = Vec::new();
 
     for f in files {
-        if f.is_file() && is_supported_image(f) {
+        if f.is_file() && is_supported_wallpaper(f) {
             let key = f.to_string_lossy().to_ascii_lowercase();
             if seen.insert(key) {
                 out.push(f.clone());
@@ -142,6 +169,8 @@ pub fn scan_wallpaper_sources(folders: &[PathBuf], files: &[PathBuf]) -> Vec<Pat
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let mut dir_files: Vec<PathBuf> = Vec::new();
+        let mut has_video = false;
         for ent in rd.flatten() {
             let p = ent.path();
             let Ok(ft) = ent.file_type() else {
@@ -149,11 +178,20 @@ pub fn scan_wallpaper_sources(folders: &[PathBuf], files: &[PathBuf]) -> Vec<Pat
             };
             if ft.is_dir() {
                 stack.push(p);
-            } else if ft.is_file() && is_supported_image(&p) {
-                let key = p.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
-                    out.push(p);
+            } else if ft.is_file() && is_supported_wallpaper(&p) {
+                if is_video_wallpaper(&p) {
+                    has_video = true;
                 }
+                dir_files.push(p);
+            }
+        }
+        for p in dir_files {
+            if has_video && is_supported_image(&p) && is_video_companion_thumbnail(&p) {
+                continue;
+            }
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(p);
             }
         }
     }
@@ -644,5 +682,34 @@ mod tests {
             assert!(is_supported_image(Path::new(name)), "应支持 {name}");
         }
         assert!(!is_supported_image(Path::new("readme.txt")));
+    }
+
+    #[test]
+    fn video_wallpaper_detection_and_thumbnail_filtering() {
+        for name in ["a.mp4", "b.MP4", "c.mkv", "d.webm", "e.mov", "f.wmv"] {
+            assert!(is_video_wallpaper(Path::new(name)), "应识别视频壁纸 {name}");
+            assert!(is_supported_wallpaper(Path::new(name)));
+        }
+        assert!(!is_video_wallpaper(Path::new("thumb_img.webp")));
+
+        let tmp = std::env::temp_dir().join("xddt_test_video_wp_scan");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let live_dir = tmp.join("Live Wallpaper").join("ITEM1");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::write(live_dir.join("ITEM1_base.mp4"), b"dummy").unwrap();
+        std::fs::write(live_dir.join("thumb_img.webp"), b"thumb").unwrap();
+        std::fs::write(tmp.join("normal_static.jpg"), b"img").unwrap();
+
+        let scanned = scan_wallpaper_sources(std::slice::from_ref(&tmp), &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(
+            scanned.len(),
+            2,
+            "应包含 1 个 .mp4 + 1 张普通静态图并自动过滤 thumb_img.webp"
+        );
+        assert!(scanned.iter().any(|p| p.ends_with("ITEM1_base.mp4")));
+        assert!(scanned.iter().any(|p| p.ends_with("normal_static.jpg")));
+        assert!(!scanned.iter().any(|p| p.ends_with("thumb_img.webp")));
     }
 }

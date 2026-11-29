@@ -5,12 +5,12 @@
 
 ---
 
-## ✨ 核心特性（v0.4.2）
+## ✨ 核心特性（v0.5.0）
 
-- **🖼️ 多显示器海量壁纸轮播（官方 `IDesktopWallpaper` COM 接口）**
+- **🖼️ 多显示器海量静态 + 动态视频壁纸轮播（官方 `IDesktopWallpaper` + Windows Media Foundation）**
   - 支持多显示器 4 种模式：**全部同步 / 每屏独立不同壁纸 / 跨屏拼接 / 仅主屏**，并支持 5 种缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`）。
-  - 完整支持 `JPG / JPEG / PNG / BMP / WebP / GIF / TIFF / HEIC / HEIF / AVIF`（借助 Windows 原生 WIC 图像组件零风险解码 HEIC/AVIF，目录内壁纸完整导入）。
-  - 后台异步递归扫描目录，采用 Fisher-Yates 无重复洗牌队列；移除设置页壁纸大图预览解码，内存占用更低。
+  - 完整支持静态图 `JPG / JPEG / PNG / BMP / WebP / GIF / TIFF / HEIC / HEIF / AVIF`（Windows 原生 WIC 解码）与 **动态视频壁纸 `MP4 / M4V / MOV / WMV / MKV / WebM`**（Windows Media Foundation DXVA 硬件解码 + `WorkerW` 桌面底层挂载，支持 Win10 / Win11 24H2，全屏自动暂停省电，切回静态图零残留）。
+  - 后台异步递归扫描目录，自动跳过动态壁纸目录附带的 `thumb_img.webp` 缩略图，采用 Fisher-Yates 无重复洗牌队列；移除设置页壁纸大图预览解码，内存占用更低。
 
 - **💃 透明桌面 3D 人偶与 `.cfg` 多人同屏编队（Zig SIMD 蒙皮内核）**
   - 完整支持 `.dcz / .dco` 单人模型与 **`.cfg` 角色组合配置**（自动过滤海报方块道具、支持多层叠加服饰与最多 8 人同屏编队伴舞，自动扩宽透明视口与摄像机距离）。
@@ -45,13 +45,13 @@
 ## 🚀 快速开始
 
 ### 方式一：使用安装程序（推荐）
-1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.4.2.exe`。
+1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.5.0.exe`。
 2. 双击运行中文安装向导（安装至当前用户目录 `%LOCALAPPDATA%\Programs\XiaoruDesktopDynamicTools`，无需管理员权限）。
 3. 可按需勾选「创建桌面快捷方式」与「Windows 开机自动启动（静默缩入系统托盘）」。
 4. 安装完成后自动运行并展开迷你控制面板。
 
 ### 方式二：绿色便携版
-1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.4.2.zip` 并解压到任意目录。
+1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.5.0.zip` 并解压到任意目录。
 2. 双击 `xiaoru-desktop-dynamic-tools.exe` 即可运行（如需首次启动直接展开面板，可加参数 `--show-panel`）。
 
 ---
@@ -177,6 +177,7 @@ iscc installer\XiaoruDesktopDynamicTools.iss
     │   ├── audio.rs                           # WASAPI 音频播放器与 MPEG 帧时长扫描器
     │   ├── choreo.rs                          # .dsq 整曲节拍编舞同步引擎
     │   ├── state.rs                           # 原子 JSON 持久化配置与资产目录扫描索引
+    │   ├── video_wallpaper.rs                 # Media Foundation 硬件解码动态视频壁纸引擎
     │   └── wallpaper.rs                       # IDesktopWallpaper 多屏壁纸与 WIC 解码轮播队列
     ├── zig/
     │   ├── build.zig                          # Zig 静态库构建配置
