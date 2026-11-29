@@ -5,7 +5,7 @@
 
 ---
 
-## ✨ 核心特性（v0.5.1）
+## ✨ 核心特性（v0.5.2）
 
 - **🖼️ 多显示器海量静态 + 动态视频壁纸轮播（官方 `IDesktopWallpaper` + Windows Media Foundation）**
   - 支持多显示器 4 种模式：**全部同步 / 每屏独立不同壁纸 / 跨屏拼接 / 仅主屏**，并支持 5 种缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`）。
@@ -46,13 +46,13 @@
 ## 🚀 快速开始
 
 ### 方式一：使用安装程序（推荐）
-1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.5.1.exe`。
+1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.5.2.exe`。
 2. 双击运行中文安装向导（安装至当前用户目录 `%LOCALAPPDATA%\Programs\XiaoruDesktopDynamicTools`，无需管理员权限）。
 3. 可按需勾选「创建桌面快捷方式」与「Windows 开机自动启动（静默缩入系统托盘）」。
 4. 安装完成后自动运行并展开迷你控制面板。
 
 ### 方式二：绿色便携版
-1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.5.1.zip` 并解压到任意目录。
+1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.5.2.zip` 并解压到任意目录。
 2. 双击 `xiaoru-desktop-dynamic-tools.exe` 即可运行（如需首次启动直接展开面板，可加参数 `--show-panel`）。
 
 ---

@@ -2,6 +2,12 @@
 
 All notable changes to **Xiaoru Desktop Dynamic Tools** are documented in this file.
 
+## [0.5.2] - 2026-11-29
+
+### Fixed
+- **彻底修复动态视频壁纸长时轮播内存/句柄/线程泄漏导致无法自动换壁纸的严重问题**：切换视频壁纸时不再反复销毁并重建 `IMFMediaEngine` 与 `HWND`，改为就地复用现有播放槽调用 `SetSource()` 切换视频源；销毁槽位时先清空源、Shutdown 并释放 COM 接口再销毁窗口，确保长时间每分钟轮播时内存、句柄数与线程数保持平稳恒定。
+- **优化缩略图过滤**：当静态壁纸子目录中同时存在原图与 `thumb_img.webp` 缩略图时，同步过滤低清缩略图。
+
 ## [0.5.1] - 2026-11-29
 
 ### Fixed

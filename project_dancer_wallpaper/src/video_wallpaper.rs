@@ -60,12 +60,14 @@ impl IMFMediaEngineNotify_Impl for VideoEngineNotify_Impl {
     }
 }
 
-/// 单个显示器（或跨屏区域）上的原生视频壁纸播放槽。
+/// 单个显示器（或跨屏区域）上的原生视频壁纸播放槽（支持就地复用切换视频源，杜绝反复重建引擎导致的内存与线程泄漏）。
 struct VideoSlot {
     hwnd: HWND,
+    x: i32,
+    y: i32,
     width: i32,
     height: i32,
-    engine: IMFMediaEngine,
+    engine: Option<IMFMediaEngine>,
     engine_ex: Option<IMFMediaEngineEx>,
     _notify: IUnknown,
     needs_layout: Arc<AtomicBool>,
@@ -73,10 +75,42 @@ struct VideoSlot {
 }
 
 impl VideoSlot {
+    /// 就地切换当前播放槽的视频源（复用同一个 `HWND` 与 `IMFMediaEngine` 实例，零新线程、零句柄泄漏）。
+    fn switch_source(
+        &mut self,
+        path: &Path,
+        fit: WallpaperFit,
+        paused: bool,
+    ) -> Result<(), String> {
+        let Some(engine) = &self.engine else {
+            return Err("视频引擎已关闭".to_string());
+        };
+        unsafe {
+            let _ = engine.Pause();
+            let _ = engine.SetMuted(true);
+            let _ = engine.SetLoop(true);
+            let _ = engine.SetAutoPlay(!paused);
+
+            let clean_path = normalize_mf_path(path);
+            let bstr = BSTR::from(clean_path.as_str());
+            engine
+                .SetSource(&bstr)
+                .map_err(|e| format!("切换视频壁纸失败 ({}): {e}", path.display()))?;
+            let _ = engine.Load();
+            if !paused {
+                let _ = engine.Play();
+            }
+        }
+        self.path = path.to_path_buf();
+        self.needs_layout.store(true, Ordering::Release);
+        let _ = self.apply_fit(fit);
+        Ok(())
+    }
+
     /// 根据当前 `WallpaperFit` 与视频原始分辨率，调用 `IMFMediaEngineEx::UpdateVideoStream` 实时更新画面裁剪与缩放。
     /// 返回 `true` 表示已完成有效布局更新，`false` 表示视频元数据尚未就绪需稍后重试。
     fn apply_fit(&self, fit: WallpaperFit) -> bool {
-        let Some(ex) = &self.engine_ex else {
+        let (Some(engine), Some(ex)) = (&self.engine, &self.engine_ex) else {
             return true;
         };
         let mut vid_w = 0u32;
@@ -99,8 +133,7 @@ impl VideoSlot {
                 let _ = ex.UpdateVideoStream(Some(&src), Some(&dst), Some(&border));
                 return true;
             }
-            if self
-                .engine
+            if engine
                 .GetNativeVideoSize(Some(&mut vid_w), Some(&mut vid_h))
                 .is_err()
                 || vid_w == 0
@@ -119,10 +152,18 @@ impl VideoSlot {
 impl Drop for VideoSlot {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.engine.Pause();
-            let _ = self.engine.Shutdown();
+            // 先清空视频源、停止并 Shutdown，再释放 COM 接口引用，最后销毁窗口，避免 Media Foundation 残留内部句柄与线程
+            if let Some(engine) = &self.engine {
+                let _ = engine.Pause();
+                let empty = BSTR::new();
+                let _ = engine.SetSource(&empty);
+                let _ = engine.Shutdown();
+            }
+            self.engine_ex = None;
+            self.engine = None;
             if !self.hwnd.0.is_null() {
                 let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
             }
         }
     }
@@ -188,11 +229,13 @@ impl VideoWallpaperManager {
         }
         self.paused = paused;
         for slot in &self.slots {
-            unsafe {
-                if paused {
-                    let _ = slot.engine.Pause();
-                } else {
-                    let _ = slot.engine.Play();
+            if let Some(engine) = &slot.engine {
+                unsafe {
+                    if paused {
+                        let _ = engine.Pause();
+                    } else {
+                        let _ = engine.Play();
+                    }
                 }
             }
         }
@@ -217,8 +260,9 @@ impl VideoWallpaperManager {
         }
     }
 
-    /// 为指定显示器矩形列表启动动态视频壁纸（每项 `(显示器矩形, 视频路径)`）。
-    /// 支持 `SameAll`、`PerMonitor`、`SpanAcross`、`PrimaryOnly` 以及混合静/动态多屏场景。
+    /// 为指定显示器矩形列表启动或**就地切换**动态视频壁纸（每项 `(显示器矩形, 视频路径)`）。
+    /// 当目标槽位数量与屏幕矩形与当前活跃槽位一致时，直接复用已有 `IMFMediaEngine` + `HWND` 仅切换 `SetSource`，
+    /// 彻底避免长时轮播反复重建 COM 解码管线导致的内存/句柄/线程泄漏。
     pub fn apply_slots(
         &mut self,
         assignments: &[(ScreenRect, PathBuf)],
@@ -226,12 +270,40 @@ impl VideoWallpaperManager {
         fit: WallpaperFit,
         paused: bool,
     ) -> Result<(), String> {
-        self.stop_all();
         self.fit = fit;
         if assignments.is_empty() {
+            self.stop_all();
             return Ok(());
         }
 
+        let (vx, vy) = virtual_screen_origin();
+        let can_reuse = self.slots.len() == assignments.len()
+            && self.slots.iter().zip(assignments.iter()).all(
+                |(slot, &((left, top, right, bottom), _))| {
+                    slot.x == left - vx
+                        && slot.y == top - vy
+                        && slot.width == (right - left).max(1)
+                        && slot.height == (bottom - top).max(1)
+                },
+            );
+
+        if can_reuse {
+            self.paused = paused;
+            self.mode = Some(mode);
+            let mut all_ok = true;
+            for (slot, (_, path)) in self.slots.iter_mut().zip(assignments.iter()) {
+                if slot.switch_source(path, fit, paused).is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return Ok(());
+            }
+            // 若极少数情况下原槽位异常，则销毁后重建
+        }
+
+        self.stop_all();
         ensure_mf_and_window_class()?;
         let workerw = find_wallpaper_workerw().ok_or_else(|| {
             "未能定位 Windows 桌面 WorkerW 图层（请确认资源管理器正在运行）".to_string()
@@ -239,7 +311,6 @@ impl VideoWallpaperManager {
         self.workerw = Some(workerw);
         self.paused = paused;
 
-        let (vx, vy) = virtual_screen_origin();
         let mut created = Vec::with_capacity(assignments.len());
 
         for &((left, top, right, bottom), ref path) in assignments {
@@ -589,9 +660,11 @@ fn create_video_slot(
 
         Ok(VideoSlot {
             hwnd,
+            x,
+            y,
             width: w,
             height: h,
-            engine,
+            engine: Some(engine),
             engine_ex,
             _notify: notify_unk,
             needs_layout,

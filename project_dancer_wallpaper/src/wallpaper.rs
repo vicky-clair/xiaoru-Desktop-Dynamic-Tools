@@ -185,8 +185,15 @@ pub fn scan_wallpaper_sources(folders: &[PathBuf], files: &[PathBuf]) -> Vec<Pat
                 dir_files.push(p);
             }
         }
+        let non_thumb_count = dir_files
+            .iter()
+            .filter(|p| !is_video_companion_thumbnail(p))
+            .count();
         for p in dir_files {
-            if has_video && is_supported_image(&p) && is_video_companion_thumbnail(&p) {
+            if (has_video || non_thumb_count > 0)
+                && is_supported_image(&p)
+                && is_video_companion_thumbnail(&p)
+            {
                 continue;
             }
             let key = p.to_string_lossy().to_ascii_lowercase();
