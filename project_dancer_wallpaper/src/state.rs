@@ -264,13 +264,10 @@ impl AssetCatalog {
         sort_asset_entries(&mut cat.characters);
         sort_asset_entries(&mut cat.motions);
         // 整曲舞曲优先按“完整长曲 (>=400 B) 在前、短片段在后 + 名称字典序”排序，
-        // 避免无音乐短片段（如 95B 的子目录片段）排在下拉列表最顶部
-        cat.sequences.sort_by(|a, b| {
-            let a_short = std::fs::metadata(&a.path).map_or(true, |m| m.len() < 400);
-            let b_short = std::fs::metadata(&b.path).map_or(true, |m| m.len() < 400);
-            a_short
-                .cmp(&b_short)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        // 使用 sort_by_cached_key 避免排序比较阶段重复触发磁盘元数据系统调用
+        cat.sequences.sort_by_cached_key(|a| {
+            let is_short = std::fs::metadata(&a.path).is_ok_and(|m| m.len() < 400);
+            (is_short, a.name.to_lowercase())
         });
         cat
     }

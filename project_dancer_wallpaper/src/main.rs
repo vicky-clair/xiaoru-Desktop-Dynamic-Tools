@@ -90,6 +90,7 @@ impl App {
         let (mut cfg, is_first_run) = AppConfig::load();
         let catalog = AssetCatalog::scan(&cfg.asset_folders);
 
+        let mut healed = false;
         if cfg
             .selected_character
             .as_ref()
@@ -97,9 +98,11 @@ impl App {
             && let Some(def_ch) = catalog.pick_default_character()
         {
             cfg.selected_character = Some(def_ch);
+            healed = true;
         }
         if cfg.selected_motion.as_ref().is_none_or(|p| !p.exists()) {
             cfg.selected_motion = catalog.pick_default_motion();
+            healed = true;
         }
         // 若当前选中的 .dsq 不存在或属于极短无配乐片段（<400B），自动回退到完整原曲舞曲
         if cfg
@@ -109,8 +112,9 @@ impl App {
             && let Some(def_seq) = catalog.pick_default_sequence()
         {
             cfg.selected_sequence = Some(def_seq);
+            healed = true;
         }
-        if is_first_run {
+        if is_first_run || healed {
             cfg.save();
         }
 
@@ -771,7 +775,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let panel = TrayPanel::new(&gpu, panel_win).expect("初始化托盘控制面板失败");
 
-        let tray = TrayController::new(
+        let tray = match TrayController::new(
             self.proxy.clone(),
             self.cfg.slideshow_enabled,
             self.cfg.music_muted,
@@ -779,14 +783,21 @@ impl ApplicationHandler<UserEvent> for App {
             self.cfg.dancer_paused,
             self.cfg.click_through,
             self.cfg.always_on_top,
-        )
-        .expect("初始化系统托盘失败");
+        ) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("系统托盘初始化警告（已降级运行，自动展示控制面板）: {e}");
+                self.panel_visible = true;
+                panel.window.set_visible(true);
+                None
+            }
+        };
 
         self.gpu = Some(gpu);
         self.dancer_window = Some(dancer_win);
         self.dancer_renderer = Some(dancer_renderer);
         self.panel = Some(panel);
-        self.tray = Some(tray);
+        self.tray = tray;
 
         // 自动启动初始 `.dsq` 整曲音乐舞蹈或用户自定义伴奏
         if let Some(custom_mp3) = self.cfg.custom_music_path.clone()
