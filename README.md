@@ -153,7 +153,10 @@ iscc installer\XiaoruDesktopDynamicTools.iss
 ├── docs/                                      # 项目详细技术与使用文档
 │   ├── ARCHITECTURE.md                        # 系统架构、渲染管线与低占用设计详解
 │   ├── ASSET_FORMAT_SPEC.md                   # .dcz / .dco / .dmp / .dsq / .emp 格式规范
+│   ├── ANIMATION_PRODUCTION_GUIDE.md          # 舞蹈动画制作、Blender 导出与适配完全教程
 │   └── USER_GUIDE.md                          # 详细操作手册与故障排查指南
+├── tools/                                     # 创作者辅助工具脚本
+│   └── pack_animation.py                      # 零依赖 Python .dmp / .dsq 打包与校验工具
 └── project_dancer_wallpaper/                  # Rust + Zig 主工程目录
     ├── Cargo.toml                             # Rust 包与依赖配置
     ├── build.rs                               # 自动编译并静态链接 Zig doll_core
@@ -189,4 +192,5 @@ iscc installer\XiaoruDesktopDynamicTools.iss
 
 - **系统架构与技术原理**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **3D 角色 / 动作 / 舞曲 / 音频格式规范**：[docs/ASSET_FORMAT_SPEC.md](docs/ASSET_FORMAT_SPEC.md)
+- **动画制作与适配完全教程**：[docs/ANIMATION_PRODUCTION_GUIDE.md](docs/ANIMATION_PRODUCTION_GUIDE.md)（含 Blender 导出脚本与 [`tools/pack_animation.py`](tools/pack_animation.py)）
 - **完整用户手册与故障排查**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
