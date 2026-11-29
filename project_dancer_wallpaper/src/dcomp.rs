@@ -253,6 +253,27 @@ pub fn style_tray_panel(hwnd_raw: isize) {
     }
 }
 
+/// 动态切换控制面板的置顶状态（打开系统文件/文件夹对话框时临时取消置顶，避免遮挡系统对话框）。
+pub fn set_panel_topmost(hwnd_raw: isize, topmost: bool) {
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let z_order = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            z_order,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// 查询主显示器可用桌面工作区（自动排除任务栏区域）。
 fn primary_work_area() -> Option<RECT> {
     let mut work = RECT::default();

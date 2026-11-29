@@ -1,6 +1,6 @@
 [package]
 name = "xiaoru-desktop-dynamic-tools"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 桌面壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
 

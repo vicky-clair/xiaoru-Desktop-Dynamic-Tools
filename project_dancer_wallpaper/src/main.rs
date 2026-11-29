@@ -22,13 +22,13 @@ use crate::audio::AudioPlayer;
 use crate::choreo::LoadedSequence;
 use crate::dcomp::{
     apply_dancer_window_style, compute_dancer_center_pos, compute_dancer_default_pos,
-    compute_tray_panel_pos, current_process_memory_mb, is_fullscreen_app_active, style_tray_panel,
-    trim_working_set,
+    compute_tray_panel_pos, current_process_memory_mb, is_fullscreen_app_active, set_panel_topmost,
+    style_tray_panel, trim_working_set,
 };
 use crate::ffi::{CharacterHandle, MotionPoolHandle};
 use crate::panel::{PanelTelemetry, TrayPanel};
 use crate::renderer::{DancerRenderer, GpuContext};
-use crate::state::{AppConfig, AssetCatalog};
+use crate::state::{AppConfig, AssetCatalog, is_likely_prop_dcz};
 use crate::tray::{TrayController, UserEvent};
 use crate::wallpaper::{WallpaperPlaylist, apply_os_wallpaper, scan_wallpaper_sources};
 
@@ -81,6 +81,8 @@ struct App {
     effective_fps: f32,
     fullscreen_auto_paused: bool,
     show_panel_on_start: bool,
+    /// 后台系统文件/文件夹选择对话框防重入标记
+    dialog_open: bool,
 }
 
 impl App {
@@ -88,14 +90,25 @@ impl App {
         let (mut cfg, is_first_run) = AppConfig::load();
         let catalog = AssetCatalog::scan(&cfg.asset_folders);
 
-        if cfg.selected_character.as_ref().is_none_or(|p| !p.exists()) {
-            cfg.selected_character = catalog.pick_default_character();
+        if cfg
+            .selected_character
+            .as_ref()
+            .is_none_or(|p| !p.exists() || is_likely_prop_dcz(p))
+            && let Some(def_ch) = catalog.pick_default_character()
+        {
+            cfg.selected_character = Some(def_ch);
         }
         if cfg.selected_motion.as_ref().is_none_or(|p| !p.exists()) {
             cfg.selected_motion = catalog.pick_default_motion();
         }
-        if cfg.selected_sequence.as_ref().is_none_or(|p| !p.exists()) {
-            cfg.selected_sequence = catalog.pick_default_sequence();
+        // 若当前选中的 .dsq 不存在或属于极短无配乐片段（<400B），自动回退到完整原曲舞曲
+        if cfg
+            .selected_sequence
+            .as_ref()
+            .is_none_or(|p| !p.exists() || std::fs::metadata(p).is_ok_and(|m| m.len() < 400))
+            && let Some(def_seq) = catalog.pick_default_sequence()
+        {
+            cfg.selected_sequence = Some(def_seq);
         }
         if is_first_run {
             cfg.save();
@@ -137,6 +150,7 @@ impl App {
             effective_fps: 0.0,
             fullscreen_auto_paused: false,
             show_panel_on_start: show_panel,
+            dialog_open: false,
         };
         app.trigger_wallpaper_scan();
         app
@@ -200,10 +214,21 @@ impl App {
                     .and_then(|s| s.to_str())
                     .unwrap_or("人偶")
                     .to_string();
+                let vcount = ch.vertex_count;
                 self.character = Some(ch);
                 self.cfg.selected_character = Some(path);
+                if !self.cfg.dancer_visible {
+                    self.cfg.dancer_visible = true;
+                    self.sync_dancer_window_style();
+                }
                 self.cfg.save();
-                self.set_toast(format!("已加载人偶：{name}"));
+                self.render_dancer_now();
+                let note = if vcount < 100 {
+                    format!("已加载模型：{name}（仅 {vcount} 顶点，可能为场景道具而非人物）")
+                } else {
+                    format!("已加载人偶：{name}")
+                };
+                self.set_toast(note);
             }
             Err(e) => self.set_toast(e),
         }
@@ -219,12 +244,15 @@ impl App {
                     .unwrap_or("动画")
                     .to_string();
                 let clips = pool.clip_count;
-                self.sequence = None; // Exit .dsq mode into standalone motion mode
+                self.sequence = None; // 退出 .dsq 整曲模式，切入单段自由动作模式
                 self.motion = Some(pool);
                 self.cfg.selected_motion = Some(path);
                 self.cfg.selected_clip_idx = 0;
+                self.cfg.dancer_paused = false;
                 self.frame_f = 0.0;
                 self.cfg.save();
+                self.sync_audio_state();
+                self.render_dancer_now();
                 self.set_toast(format!("已切换单段动作：{name} ({clips} 段)"));
             }
             Err(e) => self.set_toast(e),
@@ -251,7 +279,7 @@ impl App {
                         format!("（未找到配乐 {}）", loaded.seq.sound_file)
                     } else {
                         self.audio.stop();
-                        "（无配乐）".to_string()
+                        "（该序列无配乐）".to_string()
                     }
                 } else {
                     String::new()
@@ -261,8 +289,14 @@ impl App {
                 self.seq_clock_secs = 0.0;
                 self.cfg.selected_sequence = Some(path);
                 self.cfg.custom_music_path = None;
+                self.cfg.dancer_paused = false;
+                if !self.cfg.dancer_visible {
+                    self.cfg.dancer_visible = true;
+                    self.sync_dancer_window_style();
+                }
                 self.cfg.save();
                 self.sync_audio_state();
+                self.render_dancer_now();
                 self.set_toast(format!("正在跳整曲：{seq_name} {sound_msg}"));
             }
             Err(e) => self.set_toast(e),
@@ -278,6 +312,8 @@ impl App {
                     .unwrap_or("音乐")
                     .to_string();
                 self.cfg.custom_music_path = Some(path);
+                self.cfg.dancer_paused = false;
+                self.cfg.music_muted = false;
                 self.cfg.save();
                 self.sync_audio_state();
                 self.set_toast(format!("正在播放自定义音乐：{name}"));
@@ -416,134 +452,205 @@ impl App {
         self.set_toast("已将桌面人偶居中到主屏幕".to_string());
     }
 
+    /// 在独立后台线程启动原生系统对话框，避免阻塞 winit 事件循环重绘，
+    /// 同时临时取消面板置顶防止遮挡对话框。
+    fn spawn_file_dialog<F>(&mut self, task: F)
+    where
+        F: FnOnce(EventLoopProxy<UserEvent>) + Send + 'static,
+    {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        if let Some(p) = &self.panel
+            && let Some(hwnd) = Self::hwnd_of(&p.window)
+        {
+            set_panel_topmost(hwnd, false);
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            task(proxy);
+        });
+    }
+
+    /// 后台对话框关闭后恢复面板置顶状态并解除重入锁。
+    fn finish_file_dialog(&mut self) {
+        self.dialog_open = false;
+        if let Some(p) = &self.panel
+            && let Some(hwnd) = Self::hwnd_of(&p.window)
+        {
+            set_panel_topmost(hwnd, true);
+            if self.panel_visible {
+                p.window.request_redraw();
+            }
+        }
+    }
+
     /// 打开多选文件对话框导入单张或多张壁纸图片。
     fn pick_and_import_wallpaper_files(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new()
-            .set_title("导入一张或多张壁纸图片 (支持多选轮播)")
-            .add_filter("图片文件", &["jpg", "jpeg", "png", "bmp", "webp"])
-            .pick_files()
-            && let Some(first) = paths.first().cloned()
-        {
-            let count = paths.len();
-            self.cfg.add_wallpaper_files(paths);
-            if count > 1 && !self.cfg.slideshow_enabled {
-                self.cfg.slideshow_enabled = true;
-                self.cfg.save();
-            }
-            self.apply_wallpaper(first);
-            self.trigger_wallpaper_scan();
-        }
+        self.spawn_file_dialog(|proxy| {
+            let ev = match rfd::FileDialog::new()
+                .set_title("导入一张或多张壁纸图片 (支持多选轮播)")
+                .add_filter("图片文件", &["jpg", "jpeg", "png", "bmp", "webp"])
+                .pick_files()
+            {
+                Some(paths) if !paths.is_empty() => UserEvent::DialogPickedWallpaperFiles(paths),
+                _ => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
     /// 打开目录选择框添加壁纸文件夹并启动后台异步索引。
     fn pick_and_import_wallpaper_folder(&mut self) {
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择壁纸文件夹 (支持海量图片递归扫描与轮播)")
-            .pick_folder()
-        {
-            self.cfg.add_wallpaper_folder(folder);
-            if !self.cfg.slideshow_enabled {
-                self.cfg.slideshow_enabled = true;
-                self.cfg.save();
-            }
-            self.set_toast("正在后台扫描壁纸文件夹...".to_string());
-            self.trigger_wallpaper_scan();
-        }
+        self.spawn_file_dialog(|proxy| {
+            let ev = match rfd::FileDialog::new()
+                .set_title("选择壁纸文件夹 (支持海量图片递归扫描与轮播)")
+                .pick_folder()
+            {
+                Some(folder) => UserEvent::DialogPickedWallpaperFolder(folder),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
     /// 打开文件对话框导入单个 3D 角色模型（`.dcz` / `.dco`）。
     fn pick_and_import_character(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("导入 3D 人偶模型 (.dcz / .dco)")
-            .add_filter("3D 角色模型", &["dcz", "dco"]);
-        if let Some(root) = &self.catalog.default_asset_root {
-            let cdir = root.join("Characters");
-            if cdir.is_dir() {
-                dlg = dlg.set_directory(cdir);
+        let start_dir = self
+            .catalog
+            .preferred_root(&self.cfg.asset_folders)
+            .map(|r| {
+                let sub = r.join("Characters");
+                if sub.is_dir() { sub } else { r }
+            });
+        self.spawn_file_dialog(move |proxy| {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("导入 3D 人偶模型 (.dcz / .dco)")
+                .add_filter("3D 角色模型", &["dcz", "dco"]);
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
             }
-        }
-        if let Some(path) = dlg.pick_file() {
-            self.load_character_path(path);
-        }
+            let ev = match dlg.pick_file() {
+                Some(path) => UserEvent::DialogPickedCharacter(path),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
     /// 打开文件对话框导入单段骨骼动作库（`.dmp`）。
     fn pick_and_import_motion(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("导入单段舞蹈动作库 (.dmp)")
-            .add_filter("骨骼动作库", &["dmp"]);
-        if let Some(root) = &self.catalog.default_asset_root {
-            let mdir = root.join("Motions");
-            if mdir.is_dir() {
-                dlg = dlg.set_directory(mdir);
+        let start_dir = self
+            .catalog
+            .preferred_root(&self.cfg.asset_folders)
+            .map(|r| {
+                let sub = r.join("Motions");
+                if sub.is_dir() { sub } else { r }
+            });
+        self.spawn_file_dialog(move |proxy| {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("导入单段舞蹈动作库 (.dmp)")
+                .add_filter("骨骼动作库", &["dmp"]);
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
             }
-        }
-        if let Some(path) = dlg.pick_file() {
-            self.load_motion_path(path);
-        }
+            let ev = match dlg.pick_file() {
+                Some(path) => UserEvent::DialogPickedMotion(path),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
     /// 打开文件对话框导入整曲编舞序列（`.dsq`），自动匹配原曲音频与所需动作池。
     fn pick_and_import_sequence(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("导入整曲舞蹈序列 (.dsq，自动匹配配乐与全套动作)")
-            .add_filter("整曲编舞序列", &["dsq"]);
-        if let Some(root) = &self.catalog.default_asset_root {
-            let sdir = root.join("Sequences");
-            if sdir.is_dir() {
-                dlg = dlg.set_directory(sdir);
+        let start_dir = self
+            .catalog
+            .preferred_root(&self.cfg.asset_folders)
+            .map(|r| {
+                let sub = r.join("Sequences");
+                if sub.is_dir() { sub } else { r }
+            });
+        self.spawn_file_dialog(move |proxy| {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("导入整曲舞蹈序列 (.dsq，自动匹配配乐与全套动作)")
+                .add_filter("整曲编舞序列", &["dsq"]);
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
             }
-        }
-        if let Some(path) = dlg.pick_file() {
-            self.load_sequence_path(path, true);
-        }
+            let ev = match dlg.pick_file() {
+                Some(path) => UserEvent::DialogPickedSequence(path),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
     /// 打开文件对话框导入本地音乐覆盖当前伴奏。
     fn pick_and_import_custom_music(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("导入本地音乐伴奏 (.mp3 / .wav / .flac / .ogg / .emp)")
-            .add_filter("音频文件", &["mp3", "wav", "flac", "ogg", "m4a", "emp"]);
-        if let Some(root) = &self.catalog.default_asset_root {
-            let sdir = root.join("Sounds");
-            if sdir.is_dir() {
-                dlg = dlg.set_directory(sdir);
+        let start_dir = self
+            .catalog
+            .preferred_root(&self.cfg.asset_folders)
+            .map(|r| {
+                let sub = r.join("Sounds");
+                if sub.is_dir() { sub } else { r }
+            });
+        self.spawn_file_dialog(move |proxy| {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("导入本地音乐伴奏 (.mp3 / .wav / .flac / .ogg / .emp)")
+                .add_filter("音频文件", &["mp3", "wav", "flac", "ogg", "m4a", "emp"]);
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
             }
-        }
-        if let Some(path) = dlg.pick_file() {
-            self.load_custom_music_path(path);
-        }
+            let ev = match dlg.pick_file() {
+                Some(path) => UserEvent::DialogPickedCustomMusic(path),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
     }
 
-    /// 关联外部资产目录并重建全量索引（人偶 / 舞曲 / 动作 / 音频）。
+    /// 关联外部资产目录并在后台弹出文件夹选择框。
     fn pick_and_import_asset_folder(&mut self) {
-        let mut dlg =
-            rfd::FileDialog::new().set_title("选择人偶与舞曲资产目录 (例如 importable_assets)");
-        if let Some(root) = &self.catalog.default_asset_root {
-            dlg = dlg.set_directory(root);
-        }
-        if let Some(folder) = dlg.pick_folder() {
+        let start_dir = self.catalog.preferred_root(&self.cfg.asset_folders);
+        self.spawn_file_dialog(move |proxy| {
+            let mut dlg =
+                rfd::FileDialog::new().set_title("选择人偶与舞曲资产目录 (例如 importable_assets)");
+            if let Some(dir) = start_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            let ev = match dlg.pick_folder() {
+                Some(folder) => UserEvent::DialogPickedAssetFolder(folder),
+                None => UserEvent::DialogCancelled,
+            };
+            let _ = proxy.send_event(ev);
+        });
+    }
+
+    /// 重建资产索引；若当前未加载有效人偶（或仅加载了小道具）或未在播音乐，自动装载默认人偶与整曲。
+    fn reload_asset_catalog(&mut self, new_folder: Option<PathBuf>) {
+        if let Some(folder) = new_folder {
             self.cfg.add_asset_folder(folder);
-            self.catalog = AssetCatalog::scan(&self.cfg.asset_folders);
-            let msg = format!(
-                "已索引：{} 人偶 / {} 舞曲 / {} 动作 / {} 音频",
-                self.catalog.characters.len(),
-                self.catalog.sequences.len(),
-                self.catalog.motions.len(),
-                self.catalog.sounds.len()
-            );
-            if self.character.is_none()
-                && let Some(p) = self.catalog.pick_default_character()
-            {
-                self.load_character_path(p);
-            }
-            if self.sequence.is_none()
-                && let Some(p) = self.catalog.pick_default_sequence()
-            {
-                self.load_sequence_path(p, true);
-            }
-            self.set_toast(msg);
         }
+        self.catalog = AssetCatalog::scan(&self.cfg.asset_folders);
+        let msg = format!(
+            "已索引：{} 人偶 / {} 舞曲 / {} 动作 / {} 音频",
+            self.catalog.characters.len(),
+            self.catalog.sequences.len(),
+            self.catalog.motions.len(),
+            self.catalog.sounds.len()
+        );
+
+        let need_char = self.character.as_ref().is_none_or(|c| c.vertex_count < 100);
+        if need_char && let Some(p) = self.catalog.pick_default_character() {
+            self.load_character_path(p);
+        }
+        let need_seq = self.sequence.is_none() || !self.audio.has_track();
+        if need_seq && let Some(p) = self.catalog.pick_default_sequence() {
+            self.load_sequence_path(p, true);
+        }
+        self.set_toast(msg);
     }
 
     fn render_dancer_now(&mut self) {
@@ -757,6 +864,52 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cfg.save();
                 self.sync_dancer_window_style();
             }
+            UserEvent::DialogPickedWallpaperFiles(paths) => {
+                self.finish_file_dialog();
+                if let Some(first) = paths.first().cloned() {
+                    let count = paths.len();
+                    self.cfg.add_wallpaper_files(paths);
+                    if count > 1 && !self.cfg.slideshow_enabled {
+                        self.cfg.slideshow_enabled = true;
+                        self.cfg.save();
+                    }
+                    self.apply_wallpaper(first);
+                    self.trigger_wallpaper_scan();
+                }
+            }
+            UserEvent::DialogPickedWallpaperFolder(folder) => {
+                self.finish_file_dialog();
+                self.cfg.add_wallpaper_folder(folder);
+                if !self.cfg.slideshow_enabled {
+                    self.cfg.slideshow_enabled = true;
+                    self.cfg.save();
+                }
+                self.set_toast("正在后台扫描壁纸文件夹...".to_string());
+                self.trigger_wallpaper_scan();
+            }
+            UserEvent::DialogPickedCharacter(path) => {
+                self.finish_file_dialog();
+                self.load_character_path(path);
+            }
+            UserEvent::DialogPickedMotion(path) => {
+                self.finish_file_dialog();
+                self.load_motion_path(path);
+            }
+            UserEvent::DialogPickedSequence(path) => {
+                self.finish_file_dialog();
+                self.load_sequence_path(path, true);
+            }
+            UserEvent::DialogPickedCustomMusic(path) => {
+                self.finish_file_dialog();
+                self.load_custom_music_path(path);
+            }
+            UserEvent::DialogPickedAssetFolder(folder) => {
+                self.finish_file_dialog();
+                self.reload_asset_catalog(Some(folder));
+            }
+            UserEvent::DialogCancelled => {
+                self.finish_file_dialog();
+            }
             UserEvent::Quit => {
                 self.audio.stop();
                 self.cfg.save();
@@ -964,6 +1117,16 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     if actions.import_asset_folder {
                         self.pick_and_import_asset_folder();
+                    }
+                    if let Some(idx) = actions.remove_asset_folder
+                        && idx < self.cfg.asset_folders.len()
+                    {
+                        self.cfg.asset_folders.remove(idx);
+                        self.cfg.save();
+                        self.reload_asset_catalog(None);
+                    }
+                    if actions.refresh_asset_catalog {
+                        self.reload_asset_catalog(None);
                     }
                     if actions.clip_changed {
                         self.frame_f = 0.0;

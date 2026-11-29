@@ -40,6 +40,8 @@ pub struct PanelActions {
     pub stop_music: bool,
     pub audio_changed: bool,
     pub import_asset_folder: bool,
+    pub remove_asset_folder: Option<usize>,
+    pub refresh_asset_catalog: bool,
     pub clip_changed: bool,
     pub style_changed: bool,
     pub scale_changed: bool,
@@ -243,6 +245,24 @@ impl TrayPanel {
                         .size(10.5)
                         .color(egui::Color32::from_rgb(138, 154, 178)),
                     );
+
+                    // 顶部常驻状态提示条（不随滚动条隐藏，确保导入/切换结果第一时间可见）
+                    if let Some(msg) = &toast {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(26, 46, 40))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 118, 92)))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(150, 236, 188)),
+                                );
+                            });
+                    }
 
                     ui.add_space(6.0);
 
@@ -890,17 +910,66 @@ impl TrayPanel {
                                 {
                                     actions.config_dirty = true;
                                 }
+
+                                // 资产目录索引状态与目录列表（清晰展示当前已关联目录与索引数量）
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let idx_text = if catalog.characters.is_empty()
+                                        && catalog.sequences.is_empty()
+                                        && catalog.motions.is_empty()
+                                    {
+                                        "未索引资产：请点击上方「关联资产目录」".to_string()
+                                    } else {
+                                        format!(
+                                            "资产库：{} 人偶 / {} 舞曲 / {} 动作 / {} 音频",
+                                            catalog.characters.len(),
+                                            catalog.sequences.len(),
+                                            catalog.motions.len(),
+                                            catalog.sounds.len()
+                                        )
+                                    };
+                                    let color = if catalog.characters.is_empty() {
+                                        egui::Color32::from_rgb(240, 185, 110)
+                                    } else {
+                                        egui::Color32::from_rgb(145, 180, 205)
+                                    };
+                                    ui.label(egui::RichText::new(idx_text).size(10.5).color(color));
+                                    if !cfg.asset_folders.is_empty() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("刷新").clicked() {
+                                                    actions.refresh_asset_catalog = true;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                for (i, dir) in cfg.asset_folders.iter().enumerate() {
+                                    let short = dir
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("资产目录");
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("资产目录: {short}"))
+                                                .size(10.5)
+                                                .color(egui::Color32::from_rgb(140, 175, 195)),
+                                        )
+                                        .on_hover_text(dir.to_string_lossy());
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    actions.remove_asset_folder = Some(i);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
                             });
 
                             ui.add_space(6.0);
-                            if let Some(msg) = &toast {
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(130, 224, 170)),
-                                );
-                            }
-
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("左键拖动人偶 · 滚轮缩放 · 双击托盘设置")

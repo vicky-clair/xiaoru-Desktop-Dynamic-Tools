@@ -28,6 +28,15 @@ pub enum UserEvent {
     TogglePause,
     ToggleClickThrough,
     ToggleTopMost,
+    /// 后台文件/文件夹对话框返回结果（避免在 winit RedrawRequested 中同步阻塞导致对话框卡死或被置顶遮挡）
+    DialogPickedWallpaperFiles(Vec<PathBuf>),
+    DialogPickedWallpaperFolder(PathBuf),
+    DialogPickedCharacter(PathBuf),
+    DialogPickedMotion(PathBuf),
+    DialogPickedSequence(PathBuf),
+    DialogPickedCustomMusic(PathBuf),
+    DialogPickedAssetFolder(PathBuf),
+    DialogCancelled,
     Quit,
 }
 

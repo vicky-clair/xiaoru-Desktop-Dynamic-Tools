@@ -263,8 +263,26 @@ impl AssetCatalog {
 
         sort_asset_entries(&mut cat.characters);
         sort_asset_entries(&mut cat.motions);
-        sort_asset_entries(&mut cat.sequences);
+        // 整曲舞曲优先按“完整长曲 (>=400 B) 在前、短片段在后 + 名称字典序”排序，
+        // 避免无音乐短片段（如 95B 的子目录片段）排在下拉列表最顶部
+        cat.sequences.sort_by(|a, b| {
+            let a_short = std::fs::metadata(&a.path).map_or(true, |m| m.len() < 400);
+            let b_short = std::fs::metadata(&b.path).map_or(true, |m| m.len() < 400);
+            a_short
+                .cmp(&b_short)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
         cat
+    }
+
+    /// 返回当前最合适的资产根目录（优先使用用户手动关联的目录，其次使用自动探测目录），
+    /// 供「导入 .dcz / .dmp / .dsq / 本地音乐」文件对话框设置默认打开路径。
+    pub fn preferred_root(&self, user_folders: &[PathBuf]) -> Option<PathBuf> {
+        user_folders
+            .iter()
+            .find(|p| p.is_dir())
+            .cloned()
+            .or_else(|| self.default_asset_root.clone())
     }
 
     /// 按文件名解析音频路径（精确小写匹配失败时，回退按文件主名跨扩展名匹配，如 `.mp3` ↔ `.emp`）。
@@ -432,7 +450,12 @@ fn find_default_asset_root() -> Option<PathBuf> {
     })
 }
 
-/// 递归遍历资产目录，将 `.dcz / .dmp / .dsq` 及各类音频文件分类归档至索引。
+/// 判断 `.dcz` 文件是否属于极小体积的非人形道具（如 216B 海报面片/方块）。
+pub fn is_likely_prop_dcz(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() < 4096)
+}
+
+/// 递归遍历资产目录，将 `.dcz / .dco / .dmp / .dsq` 及各类音频文件分类归档至索引。
 fn collect_assets_recursive(
     dir: &Path,
     cat: &mut AssetCatalog,
@@ -463,8 +486,9 @@ fn collect_assets_recursive(
                 .unwrap_or("unknown")
                 .to_string();
             match ext.as_str() {
-                "dcz" => {
-                    if seen_chars.insert(key) {
+                "dcz" | "dco" => {
+                    // 目录批量索引时自动跳过 < 4 KB 的平面海报/道具面片，确保下拉框均为完整 3D 人偶
+                    if !is_likely_prop_dcz(&path) && seen_chars.insert(key) {
                         cat.characters.push(AssetEntry { name, path });
                     }
                 }
@@ -481,7 +505,7 @@ fn collect_assets_recursive(
                         cat.sequences.push(AssetEntry { name, path });
                     }
                 }
-                "mp3" | "emp" | "wav" | "flac" | "ogg" => {
+                "mp3" | "emp" | "wav" | "flac" | "ogg" | "m4a" => {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                         cat.sounds.entry(fname.to_ascii_lowercase()).or_insert(path);
                     }
@@ -489,5 +513,49 @@ fn collect_assets_recursive(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_filters_prop_dcz_and_prioritizes_full_songs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("importable_assets");
+        if !root.exists() {
+            return;
+        }
+        let cat = AssetCatalog::scan(std::slice::from_ref(&root));
+        assert!(cat.characters.len() >= 300, "应索引 300+ 完整人形角色");
+        assert!(
+            cat.characters.iter().all(|c| !is_likely_prop_dcz(&c.path)),
+            "目录索引不应混入 <4KB 平面道具模型"
+        );
+        assert!(
+            !cat.sequences.is_empty()
+                && std::fs::metadata(&cat.sequences[0].path).is_ok_and(|m| m.len() >= 400),
+            "舞曲列表首位应为完整长曲而非短片段: {:?}",
+            cat.sequences.first()
+        );
+        assert!(
+            cat.pick_default_character()
+                .unwrap()
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("BoA_Black")
+        );
+        assert!(
+            cat.pick_default_sequence()
+                .unwrap()
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("aiya")
+        );
     }
 }
