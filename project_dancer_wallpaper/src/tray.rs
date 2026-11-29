@@ -1,8 +1,13 @@
+//! Windows 系统托盘图标与右键快捷菜单控制器。
+//! 负责创建常驻托盘图标（左键单击/双击开关控制面板，右键弹出快捷菜单），
+//! 并将托盘事件异步转发至主事件循环。
+
 use std::path::PathBuf;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::EventLoopProxy;
 
+/// 发送给主事件循环的自定义应用事件。
 #[derive(Debug, Clone)]
 pub enum UserEvent {
     TogglePanel,
@@ -26,6 +31,7 @@ pub enum UserEvent {
     Quit,
 }
 
+/// 系统托盘生命周期与复选菜单状态同步器。
 pub struct TrayController {
     _tray: TrayIcon,
     pub item_slideshow: CheckMenuItem,
@@ -37,6 +43,7 @@ pub struct TrayController {
 }
 
 impl TrayController {
+    /// 初始化系统托盘图标、构建中文右键菜单并注册点击/菜单事件回调。
     pub fn new(
         proxy: EventLoopProxy<UserEvent>,
         slideshow: bool,
@@ -67,33 +74,49 @@ impl TrayController {
         let id_top = MenuId::new("toggle_top");
         let id_quit = MenuId::new("quit");
 
-        let item_open = MenuItem::with_id(id_open.clone(), "打开控制面板 (双击托盘)", true, None);
+        let item_open =
+            MenuItem::with_id(id_open.clone(), "打开控制面板 (单击/双击托盘)", true, None);
         let item_wp_next = MenuItem::with_id(id_wp_next.clone(), "下一张壁纸", true, None);
         let item_wp_prev = MenuItem::with_id(id_wp_prev.clone(), "上一张壁纸", true, None);
         let item_slideshow =
             CheckMenuItem::with_id(id_slideshow.clone(), "开启壁纸轮播", true, slideshow, None);
-        let item_wp_files =
-            MenuItem::with_id(id_wp_files.clone(), "导入壁纸图片 (支持多选)...", true, None);
-        let item_wp_folder =
-            MenuItem::with_id(id_wp_folder.clone(), "添加壁纸文件夹 (海量图库)...", true, None);
+        let item_wp_files = MenuItem::with_id(
+            id_wp_files.clone(),
+            "导入壁纸图片 (支持多选)...",
+            true,
+            None,
+        );
+        let item_wp_folder = MenuItem::with_id(
+            id_wp_folder.clone(),
+            "添加壁纸文件夹 (海量图库)...",
+            true,
+            None,
+        );
 
         let item_seq_next = MenuItem::with_id(id_seq_next.clone(), "下一首舞曲 (.dsq)", true, None);
         let item_muted = CheckMenuItem::with_id(id_mute.clone(), "静音", true, muted, None);
         let item_import_seq =
             MenuItem::with_id(id_import_seq.clone(), "导入整曲舞蹈 (.dsq)...", true, None);
-        let item_import_music =
-            MenuItem::with_id(id_import_music.clone(), "导入本地音乐 (.mp3/.wav)...", true, None);
+        let item_import_music = MenuItem::with_id(
+            id_import_music.clone(),
+            "导入本地音乐 (.mp3/.wav)...",
+            true,
+            None,
+        );
 
         let item_char = MenuItem::with_id(id_char.clone(), "导入人偶 (.dcz/.dco)...", true, None);
         let item_mot = MenuItem::with_id(id_mot.clone(), "导入单段动作 (.dmp)...", true, None);
         let item_asset_dir =
             MenuItem::with_id(id_asset_dir.clone(), "关联人偶/舞曲资产目录...", true, None);
 
-        let item_visible = CheckMenuItem::with_id(id_vis.clone(), "显示桌面人偶", true, visible, None);
-        let item_paused = CheckMenuItem::with_id(id_pause.clone(), "暂停舞蹈与音乐", true, paused, None);
+        let item_visible =
+            CheckMenuItem::with_id(id_vis.clone(), "显示桌面人偶", true, visible, None);
+        let item_paused =
+            CheckMenuItem::with_id(id_pause.clone(), "暂停舞蹈与音乐", true, paused, None);
         let item_click_through =
             CheckMenuItem::with_id(id_ct.clone(), "鼠标穿透人偶", true, click_through, None);
-        let item_topmost = CheckMenuItem::with_id(id_top.clone(), "人偶置顶显示", true, topmost, None);
+        let item_topmost =
+            CheckMenuItem::with_id(id_top.clone(), "人偶置顶显示", true, topmost, None);
         let item_quit = MenuItem::with_id(id_quit.clone(), "退出", true, None);
 
         menu.append_items(&[
@@ -126,7 +149,7 @@ impl TrayController {
         let icon = build_tray_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("舞韵壁纸 & 桌面人偶 — 双击或右键设置")
+            .with_tooltip("Xiaoru Desktop Dynamic Tools — 单击/双击打开面板，右键设置")
             .with_icon(icon)
             .with_menu_on_left_click(false)
             .build()
@@ -137,10 +160,8 @@ impl TrayController {
             TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } => {
-                let _ = p_tray.send_event(UserEvent::TogglePanel);
             }
-            TrayIconEvent::Click {
+            | TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
@@ -206,6 +227,7 @@ impl TrayController {
         })
     }
 
+    /// 将当前应用开关状态同步回右键菜单复选框。
     pub fn sync_checks(
         &self,
         slideshow: bool,
@@ -224,6 +246,7 @@ impl TrayController {
     }
 }
 
+/// 程序化生成 32×32 抗锯齿圆角渐变蓝舞者托盘图标（无需外部图标资源依赖）。
 fn build_tray_icon() -> Result<Icon, String> {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
@@ -245,15 +268,14 @@ fn build_tray_icon() -> Result<Icon, String> {
                 let g = (140.0 + 70.0 * (1.0 - fy)) as u8;
                 let b = (210.0 + 35.0 * fy) as u8;
 
+                // 绘制居中的白色舞者剪影
                 let head = ((fx - 0.5).powi(2) + (fy - 0.28).powi(2)).sqrt() < 0.095;
                 let torso = dx < 0.075 && fy > 0.38 && fy < 0.64;
                 let arms = (fy - 0.45 + 0.25 * (fx - 0.5).abs()).abs() < 0.045 && dx < 0.28;
-                let leg_l = ((fx - (0.5 - (fy - 0.62) * 0.55)).abs() < 0.048)
-                    && fy >= 0.60
-                    && fy < 0.85;
-                let leg_r = ((fx - (0.5 + (fy - 0.62) * 0.55)).abs() < 0.048)
-                    && fy >= 0.60
-                    && fy < 0.85;
+                let leg_l =
+                    ((fx - (0.5 - (fy - 0.62) * 0.55)).abs() < 0.048) && (0.60..0.85).contains(&fy);
+                let leg_r =
+                    ((fx - (0.5 + (fy - 0.62) * 0.55)).abs() < 0.048) && (0.60..0.85).contains(&fy);
 
                 if head || torso || arms || leg_l || leg_r {
                     rgba[idx] = 250;
@@ -269,6 +291,5 @@ fn build_tray_icon() -> Result<Icon, String> {
             }
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32)
-        .map_err(|e| format!("生成托盘图标失败: {e}"))
+    Icon::from_rgba(rgba, size as u32, size as u32).map_err(|e| format!("生成托盘图标失败: {e}"))
 }

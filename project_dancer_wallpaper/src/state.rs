@@ -1,40 +1,71 @@
-use crate::wallpaper::{get_current_os_wallpaper, WallpaperFit};
+//! 应用持久化配置（`config.json`）与 3D 角色/动作/舞曲/音频资产目录扫描索引。
+
+use crate::wallpaper::{WallpaperFit, get_current_os_wallpaper};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// 用户持久化配置（保存在 `%APPDATA%\Xiaoru\XiaoruDesktopDynamicTools\config\config.json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// 是否显示桌面 3D 人偶
     pub dancer_visible: bool,
+    /// 是否暂停舞蹈与音乐
     pub dancer_paused: bool,
+    /// 是否开启人偶窗口全区域鼠标穿透
     pub click_through: bool,
+    /// 是否将人偶窗口置顶于普通窗口之上
     pub always_on_top: bool,
+    /// 全屏游戏/视频时是否自动暂停渲染与音频以节省资源
     pub auto_pause_fullscreen: bool,
+    /// 人偶窗口缩放倍率 `[0.5, 2.0]`
     pub dancer_scale: f32,
+    /// 人偶全局不透明度 `[0.25, 1.0]`
     pub dancer_opacity: f32,
+    /// 人偶水平旋转角度（度，`[-180, 180]`）
     pub dancer_yaw_deg: f32,
+    /// 渲染帧率上限（15 / 30 / 60 FPS）
     pub target_fps: u32,
+    /// 单段自由动作播放倍率 `[0.25, 2.0]`
     pub speed_multiplier: f32,
+    /// 上次拖动保存的桌面人偶物理像素坐标
     pub dancer_pos: Option<(i32, i32)>,
+    /// 当前选中的 3D 人偶模型路径
     pub selected_character: Option<PathBuf>,
+    /// 当前选中的单段动作库路径
     pub selected_motion: Option<PathBuf>,
+    /// 当前单段动作库中的片段下标
     pub selected_clip_idx: u32,
+    /// 当前选中的 `.dsq` 整曲舞曲路径
     pub selected_sequence: Option<PathBuf>,
+    /// 用户主动导入的本地覆盖配乐路径
     pub custom_music_path: Option<PathBuf>,
+    /// 音乐音量 `[0.0, 1.0]`
     pub music_volume: f32,
+    /// 是否静音
     pub music_muted: bool,
+    /// 舞曲播完后是否自动连播下一首 `.dsq`
     pub music_auto_next: bool,
+    /// 用户关联的外部资产根目录列表
     pub asset_folders: Vec<PathBuf>,
+    /// 系统壁纸适配模式
     pub wallpaper_fit: WallpaperFit,
+    /// 当前生效的壁纸路径
     pub current_wallpaper: Option<PathBuf>,
+    /// 最近使用过的壁纸历史记录（最多 8 条）
     pub wallpaper_history: Vec<PathBuf>,
+    /// 已添加的壁纸图库文件夹列表
     pub wallpaper_folders: Vec<PathBuf>,
+    /// 单独导入的壁纸图片文件列表
     pub wallpaper_files: Vec<PathBuf>,
+    /// 是否开启壁纸定时自动轮播
     pub slideshow_enabled: bool,
+    /// 壁纸轮播间隔（秒）
     pub slideshow_interval_secs: u64,
+    /// 壁纸轮播是否采用随机顺序
     pub slideshow_shuffle: bool,
 }
 
@@ -74,8 +105,9 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 获取并自动创建应用程序配置与缓存目录。
     pub fn data_dir() -> PathBuf {
-        if let Some(pd) = ProjectDirs::from("com", "DancerWallpaper", "DancerWallpaper") {
+        if let Some(pd) = ProjectDirs::from("com", "Xiaoru", "XiaoruDesktopDynamicTools") {
             let dir = pd.config_dir().to_path_buf();
             let _ = std::fs::create_dir_all(&dir);
             return dir;
@@ -83,20 +115,21 @@ impl AppConfig {
         PathBuf::from(".")
     }
 
+    /// 配置文件完整路径。
     pub fn config_path() -> PathBuf {
         Self::data_dir().join("config.json")
     }
 
-    /// Returns (config, is_first_run).
+    /// 加载配置文件，返回 `(配置实例, 是否为首次运行)`。
     pub fn load() -> (Self, bool) {
         let p = Self::config_path();
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                if cfg.current_wallpaper.is_none() {
-                    cfg.current_wallpaper = get_current_os_wallpaper();
-                }
-                return (cfg, false);
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            if cfg.current_wallpaper.is_none() {
+                cfg.current_wallpaper = get_current_os_wallpaper();
             }
+            return (cfg, false);
         }
         let mut cfg = Self::default();
         if let Some(wp) = cfg.current_wallpaper.clone() {
@@ -105,12 +138,14 @@ impl AppConfig {
         (cfg, true)
     }
 
+    /// 将当前配置以格式化 JSON 写入磁盘。
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(Self::config_path(), json);
         }
     }
 
+    /// 记录最近应用的壁纸路径并去重保留最新 8 条。
     pub fn push_wallpaper_history(&mut self, path: PathBuf) {
         self.current_wallpaper = Some(path.clone());
         self.wallpaper_history.retain(|p| p != &path);
@@ -119,20 +154,17 @@ impl AppConfig {
         self.save();
     }
 
+    /// 添加壁纸扫描目录（忽略重复项）。
     pub fn add_wallpaper_folder(&mut self, folder: PathBuf) -> bool {
-        let key = folder.to_string_lossy().to_ascii_lowercase();
-        if self
-            .wallpaper_folders
-            .iter()
-            .any(|p| p.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            return false;
+        if push_unique_path(&mut self.wallpaper_folders, folder) {
+            self.save();
+            true
+        } else {
+            false
         }
-        self.wallpaper_folders.push(folder);
-        self.save();
-        true
     }
 
+    /// 批量添加单张壁纸文件（自动去重）。
     pub fn add_wallpaper_files(&mut self, files: Vec<PathBuf>) -> usize {
         let mut existing: HashSet<String> = self
             .wallpaper_files
@@ -153,59 +185,68 @@ impl AppConfig {
         added
     }
 
+    /// 添加资产扫描目录（忽略重复项）。
     pub fn add_asset_folder(&mut self, folder: PathBuf) -> bool {
-        let key = folder.to_string_lossy().to_ascii_lowercase();
-        if self
-            .asset_folders
-            .iter()
-            .any(|p| p.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            return false;
+        if push_unique_path(&mut self.asset_folders, folder) {
+            self.save();
+            true
+        } else {
+            false
         }
-        self.asset_folders.push(folder);
-        self.save();
-        true
     }
 }
 
+/// 列表内按大小写无关路径去重追加辅助函数。
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) -> bool {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if list
+        .iter()
+        .any(|p| p.to_string_lossy().to_ascii_lowercase() == key)
+    {
+        return false;
+    }
+    list.push(path);
+    true
+}
+
+/// 单条可检索资产条目（用于面板下拉列表展示与路径索引）。
 #[derive(Debug, Clone)]
 pub struct AssetEntry {
     pub name: String,
     pub path: PathBuf,
 }
 
+/// 全量本地资产目录索引：涵盖角色、动作库、整曲舞曲、音频映射以及 `.dmp` 的 `pool_id` 速查表。
 #[derive(Debug, Default)]
 pub struct AssetCatalog {
     pub default_asset_root: Option<PathBuf>,
     pub characters: Vec<AssetEntry>,
     pub motions: Vec<AssetEntry>,
     pub sequences: Vec<AssetEntry>,
+    /// 小写文件名 -> 音频文件完整路径（涵盖 `.mp3 / .emp / .wav / .flac / .ogg`）
     pub sounds: HashMap<String, PathBuf>,
+    /// `.dmp` 动作池 32 位 `pool_id` -> 动作库文件路径
     pub pool_id_map: HashMap<u32, PathBuf>,
 }
 
 impl AssetCatalog {
+    /// 递归扫描用户关联目录与自动发现的默认资产目录，构建完整索引。
     pub fn scan(extra_folders: &[PathBuf]) -> Self {
         let default_asset_root = find_default_asset_root();
         let mut cat = Self {
             default_asset_root: default_asset_root.clone(),
-            characters: Vec::new(),
-            motions: Vec::new(),
-            sequences: Vec::new(),
-            sounds: HashMap::new(),
-            pool_id_map: HashMap::new(),
+            ..Default::default()
         };
 
         let mut seen_chars = HashSet::new();
         let mut seen_motions = HashSet::new();
         let mut seen_seqs = HashSet::new();
 
-        let mut scan_roots: Vec<PathBuf> = Vec::new();
-        for f in extra_folders {
-            if f.is_dir() {
-                scan_roots.push(f.clone());
-            }
-        }
+        let mut scan_roots: Vec<PathBuf> = extra_folders
+            .iter()
+            .filter(|f| f.is_dir())
+            .cloned()
+            .collect();
         if let Some(root) = default_asset_root {
             scan_roots.push(root);
         }
@@ -220,15 +261,13 @@ impl AssetCatalog {
             );
         }
 
-        cat.characters
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        cat.motions
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        cat.sequences
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        sort_asset_entries(&mut cat.characters);
+        sort_asset_entries(&mut cat.motions);
+        sort_asset_entries(&mut cat.sequences);
         cat
     }
 
+    /// 按文件名解析音频路径（精确小写匹配失败时，回退按文件主名跨扩展名匹配，如 `.mp3` ↔ `.emp`）。
     pub fn resolve_sound(&self, raw_name: &str) -> Option<PathBuf> {
         let trimmed = raw_name.trim().replace('\\', "/");
         let fname = trimmed.rsplit('/').next().unwrap_or(&trimmed);
@@ -236,7 +275,6 @@ impl AssetCatalog {
         if let Some(p) = self.sounds.get(&lower) {
             return Some(p.clone());
         }
-        // Fallback: match by file stem (handles .mp3 <-> .emp naming differences)
         let stem = Path::new(&lower)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -253,111 +291,43 @@ impl AssetCatalog {
         None
     }
 
+    /// 注册单个手动导入的角色文件至下拉目录。
     pub fn register_single_character(&mut self, path: &Path) {
-        let key = path.to_string_lossy().to_ascii_lowercase();
-        if !self
-            .characters
-            .iter()
-            .any(|e| e.path.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            self.characters.push(AssetEntry {
-                name,
-                path: path.to_path_buf(),
-            });
-            self.characters
-                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        }
+        register_asset_entry(&mut self.characters, path);
     }
 
+    /// 注册单个手动导入的动作库文件，并同步更新 `pool_id_map`。
     pub fn register_single_motion(&mut self, path: &Path) {
-        let key = path.to_string_lossy().to_ascii_lowercase();
         if let Some(pid) = read_dmp_pool_id(path) {
             self.pool_id_map.insert(pid, path.to_path_buf());
         }
-        if !self
-            .motions
-            .iter()
-            .any(|e| e.path.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            self.motions.push(AssetEntry {
-                name,
-                path: path.to_path_buf(),
-            });
-            self.motions
-                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        }
+        register_asset_entry(&mut self.motions, path);
     }
 
+    /// 注册单个手动导入的 `.dsq` 整曲序列文件。
     pub fn register_single_sequence(&mut self, path: &Path) {
-        let key = path.to_string_lossy().to_ascii_lowercase();
-        if !self
-            .sequences
-            .iter()
-            .any(|e| e.path.to_string_lossy().to_ascii_lowercase() == key)
-        {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            self.sequences.push(AssetEntry {
-                name,
-                path: path.to_path_buf(),
-            });
-            self.sequences
-                .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        }
+        register_asset_entry(&mut self.sequences, path);
     }
 
+    /// 首次启动时自动挑选默认展示角色。
     pub fn pick_default_character(&self) -> Option<PathBuf> {
-        for preferred in ["BoA_Black", "082", "BoA"] {
-            if let Some(e) = self
-                .characters
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(preferred))
-            {
-                return Some(e.path.clone());
-            }
-        }
-        self.characters.first().map(|c| c.path.clone())
+        pick_preferred_entry(&self.characters, &["BoA_Black", "082", "BoA"])
     }
 
+    /// 首次启动时自动挑选默认单段动作。
     pub fn pick_default_motion(&self) -> Option<PathBuf> {
-        for preferred in ["073", "001", "002"] {
-            if let Some(e) = self
-                .motions
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(preferred))
-            {
-                return Some(e.path.clone());
-            }
-        }
-        self.motions.first().map(|m| m.path.clone())
+        pick_preferred_entry(&self.motions, &["073", "001", "002"])
     }
 
+    /// 首次启动时自动挑选默认整曲舞曲。
     pub fn pick_default_sequence(&self) -> Option<PathBuf> {
-        for preferred in ["aiya", "No1", "ComeOn", "AtlantisPrincess"] {
-            if let Some(e) = self
-                .sequences
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(preferred))
-            {
-                return Some(e.path.clone());
-            }
-        }
-        self.sequences.first().map(|s| s.path.clone())
+        pick_preferred_entry(
+            &self.sequences,
+            &["aiya", "No1", "HeyComeOn", "AtlantisPrincess"],
+        )
     }
 
+    /// 在舞曲列表中切换到上一首或下一首（支持首尾循环）。
     pub fn next_sequence(&self, current: Option<&Path>, step_back: bool) -> Option<PathBuf> {
         if self.sequences.is_empty() {
             return None;
@@ -378,7 +348,42 @@ impl AssetCatalog {
     }
 }
 
-/// Fast 9-byte header read of .dmp Motion Pool to map `pool_id -> file_path` in < 0.02 ms/file.
+fn sort_asset_entries(list: &mut [AssetEntry]) {
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+}
+
+fn register_asset_entry(list: &mut Vec<AssetEntry>, path: &Path) {
+    let key = path.to_string_lossy().to_ascii_lowercase();
+    if !list
+        .iter()
+        .any(|e| e.path.to_string_lossy().to_ascii_lowercase() == key)
+    {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        list.push(AssetEntry {
+            name,
+            path: path.to_path_buf(),
+        });
+        sort_asset_entries(list);
+    }
+}
+
+fn pick_preferred_entry(list: &[AssetEntry], preferred: &[&str]) -> Option<PathBuf> {
+    for target in preferred {
+        if let Some(e) = list
+            .iter()
+            .find(|item| item.name.eq_ignore_ascii_case(target))
+        {
+            return Some(e.path.clone());
+        }
+    }
+    list.first().map(|item| item.path.clone())
+}
+
+/// 仅读取 `.dmp` 文件前 9 字节头部即可提取 `pool_id`（单文件耗时 < 0.02 ms）。
 fn read_dmp_pool_id(path: &Path) -> Option<u32> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut hdr = [0u8; 9];
@@ -390,13 +395,22 @@ fn read_dmp_pool_id(path: &Path) -> Option<u32> {
     }
 }
 
+/// 自动探测常见本地资产目录位置：
+/// 1. 环境变量 `XDDT_ASSETS_DIR`；
+/// 2. 当前工作目录及父目录中的 `importable_assets` / `assets`；
+/// 3. 可执行文件所在目录及向上最多 5 级祖先目录。
 fn find_default_asset_root() -> Option<PathBuf> {
     let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("XDDT_ASSETS_DIR") {
+        candidates.push(PathBuf::from(env_dir));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("importable_assets"));
+        candidates.push(cwd.join("assets"));
         candidates.push(cwd.clone());
         if let Some(p) = cwd.parent() {
             candidates.push(p.join("importable_assets"));
+            candidates.push(p.join("assets"));
             candidates.push(p.to_path_buf());
         }
     }
@@ -405,23 +419,20 @@ fn find_default_asset_root() -> Option<PathBuf> {
         for _ in 0..5 {
             if let Some(d) = cur {
                 candidates.push(d.join("importable_assets"));
+                candidates.push(d.join("assets"));
                 candidates.push(d.to_path_buf());
                 cur = d.parent();
             }
         }
     }
-    candidates.push(PathBuf::from(r"c:\XMWJJ\xiaorui-D-Player\importable_assets"));
 
-    for c in candidates {
-        if c.join("Characters").is_dir()
+    candidates.into_iter().find(|c| {
+        c.join("Characters").is_dir()
             && (c.join("Motions").is_dir() || c.join("Sequences").is_dir())
-        {
-            return Some(c);
-        }
-    }
-    None
+    })
 }
 
+/// 递归遍历资产目录，将 `.dcz / .dmp / .dsq` 及各类音频文件分类归档至索引。
 fn collect_assets_recursive(
     dir: &Path,
     cat: &mut AssetCatalog,
@@ -472,9 +483,7 @@ fn collect_assets_recursive(
                 }
                 "mp3" | "emp" | "wav" | "flac" | "ogg" => {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                        cat.sounds
-                            .entry(fname.to_ascii_lowercase())
-                            .or_insert(path);
+                        cat.sounds.entry(fname.to_ascii_lowercase()).or_insert(path);
                     }
                 }
                 _ => {}

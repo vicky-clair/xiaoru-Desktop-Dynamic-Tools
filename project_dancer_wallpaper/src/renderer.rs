@@ -1,5 +1,9 @@
+//! DirectX 12 离屏 3D 人偶渲染器（`wgpu` + `LayeredPresenter`）。
+//! 每帧调用 Zig SIMD 内核更新蒙皮顶点缓冲区，渲染至预乘 Alpha 的 `Bgra8UnormSrgb` 离屏纹理，
+//! 再通过 staging buffer 读回并原子提交给 Win32 透明分层窗口，实现全系统零白边透明合成。
+
 use crate::dcomp::LayeredPresenter;
-use crate::ffi::{resolve_texture_path, CharacterHandle, GpuVertex, MotionPoolHandle};
+use crate::ffi::{CharacterHandle, GpuVertex, MotionPoolHandle, resolve_texture_path};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -7,6 +11,7 @@ use wgpu::util::DeviceExt;
 
 const RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
+/// 上传至着色器的每帧 Uniform 数据（需满足 16 字节对齐）。
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct Uniforms {
@@ -15,12 +20,14 @@ struct Uniforms {
     opacity_pad: [f32; 4],
 }
 
+/// 单个材质子网格对应的 GPU 索引缓冲区与贴图绑定组。
 struct SubMeshGpu {
     index_buf: wgpu::Buffer,
     index_count: u32,
     tex_bind_group: wgpu::BindGroup,
 }
 
+/// 共享的 DirectX 12 低功耗 GPU 上下文（同时服务 3D 人偶与托盘控制面板）。
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -29,6 +36,7 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// 请求低功耗 DirectX 12 适配器并创建内存优化型逻辑设备。
     pub fn new() -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12,
@@ -44,10 +52,10 @@ impl GpuContext {
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("dancer-gpu-device"),
+                label: Some("xddt-gpu-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -63,6 +71,7 @@ impl GpuContext {
     }
 }
 
+/// 桌面 3D 透明人偶渲染器。
 pub struct DancerRenderer {
     presenter: Option<LayeredPresenter>,
     width: u32,
@@ -83,11 +92,13 @@ pub struct DancerRenderer {
 }
 
 impl DancerRenderer {
+    /// 创建绑定到桌面浮窗 HWND 的渲染器实例。
     pub fn new(gpu: &GpuContext, hwnd_raw: isize, width: u32, height: u32) -> Result<Self, String> {
         let presenter = LayeredPresenter::new(hwnd_raw, width, height)?;
         Self::new_internal(gpu, Some(presenter), width, height)
     }
 
+    /// 创建无窗口离屏渲染器（供自动化单元测试在无桌面环境下校验像素）。
     #[cfg(test)]
     pub fn new_headless(gpu: &GpuContext, width: u32, height: u32) -> Result<Self, String> {
         Self::new_internal(gpu, None, width, height)
@@ -276,6 +287,7 @@ impl DancerRenderer {
         })
     }
 
+    /// 窗口缩放时重建离屏纹理、深度缓冲、读回缓冲及 LayeredPresenter DIBSection。
     pub fn resize(&mut self, gpu: &GpuContext, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -296,6 +308,7 @@ impl DancerRenderer {
         }
     }
 
+    /// 上传新角色模型的初始顶点缓冲、子网格索引缓冲及全部材质贴图至 GPU。
     pub fn upload_character(&mut self, gpu: &GpuContext, ch: &CharacterHandle) {
         self.cpu_verts = vec![GpuVertex::zeroed(); ch.vertex_count];
         ch.evaluate_pose(None, 0, 0.0, &mut self.cpu_verts);
@@ -380,6 +393,8 @@ impl DancerRenderer {
         }
     }
 
+    /// 渲染单帧 3D 人偶并原子呈现到桌面透明窗口。
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         gpu: &GpuContext,
@@ -408,6 +423,8 @@ impl DancerRenderer {
         }
     }
 
+    /// 执行 SIMD 蒙皮、提交 DX12 渲染通道并将结果拷贝至读回缓冲。
+    #[allow(clippy::too_many_arguments)]
     fn render_to_readback(
         &mut self,
         gpu: &GpuContext,
@@ -418,12 +435,12 @@ impl DancerRenderer {
         yaw_deg: f32,
         opacity: f32,
     ) {
-        if let (Some(ch), Some(vbuf)) = (character, self.vertex_buf.as_ref()) {
-            if self.cpu_verts.len() == ch.vertex_count {
-                ch.evaluate_pose(motion, clip_idx, frame_f, &mut self.cpu_verts);
-                gpu.queue
-                    .write_buffer(vbuf, 0, bytemuck::cast_slice(&self.cpu_verts));
-            }
+        if let (Some(ch), Some(vbuf)) = (character, self.vertex_buf.as_ref())
+            && self.cpu_verts.len() == ch.vertex_count
+        {
+            ch.evaluate_pose(motion, clip_idx, frame_f, &mut self.cpu_verts);
+            gpu.queue
+                .write_buffer(vbuf, 0, bytemuck::cast_slice(&self.cpu_verts));
         }
 
         let aspect = self.width as f32 / self.height.max(1) as f32;
@@ -510,6 +527,7 @@ impl DancerRenderer {
         gpu.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    /// 离屏渲染并转换返回标准 RGBA8 像素数组（供自动化测试像素断言）。
     #[cfg(test)]
     pub fn render_to_rgba_vec(
         &mut self,
@@ -532,7 +550,6 @@ impl DancerRenderer {
         for y in 0..(self.height as usize) {
             let row = &mapped[y * row_stride..y * row_stride + (self.width as usize) * 4];
             for px in row.chunks_exact(4) {
-                // BGRA -> RGBA
                 rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
         }
@@ -542,6 +559,7 @@ impl DancerRenderer {
     }
 }
 
+/// 创建离屏颜色纹理、深度缓冲与 256 字节对齐的 CPU 读回缓冲区。
 fn create_offscreen_targets(
     device: &wgpu::Device,
     width: u32,
@@ -605,17 +623,19 @@ fn create_offscreen_targets(
     )
 }
 
+/// 加载材质贴图并执行垂直翻转（适配 `.dcz` 资产的左下角 UV 原点约定）；
+/// 贴图缺失时回退为柔和纯色调色板，确保模型始终可见。
 fn load_material_rgba(
     dcz_path: &std::path::Path,
     tex_name: &str,
     mat_idx: usize,
 ) -> (Vec<u8>, u32, u32) {
-    if let Some(p) = resolve_texture_path(dcz_path, tex_name) {
-        if let Ok(img) = image::open(&p) {
-            let rgba = img.flipv().to_rgba8();
-            let (w, h) = rgba.dimensions();
-            return (rgba.into_raw(), w.max(1), h.max(1));
-        }
+    if let Some(p) = resolve_texture_path(dcz_path, tex_name)
+        && let Ok(img) = image::open(&p)
+    {
+        let rgba = img.flipv().to_rgba8();
+        let (w, h) = rgba.dimensions();
+        return (rgba.into_raw(), w.max(1), h.max(1));
     }
     let palette: [[u8; 4]; 6] = [
         [236, 206, 188, 255],
@@ -635,40 +655,35 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn gpu_render_boa_black_visible_with_transparent_bg() {
+    fn gpu_render_character_visible_with_transparent_bg() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("importable_assets");
-        let boa = root.join("Characters").join("BoA_Black").join("BoA_Black.dcz");
+        let boa = root
+            .join("Characters")
+            .join("BoA_Black")
+            .join("BoA_Black.dcz");
         let dmp = root.join("Motions").join("073.dmp");
+        if !boa.exists() || !dmp.exists() {
+            // 无本地可选资产包时优雅跳过 GPU 渲染集成测试
+            return;
+        }
 
-        let gpu = GpuContext::new().expect("init DX12 GPU");
-        let ch = CharacterHandle::load_file(&boa).expect("load BoA_Black");
-        let pool = MotionPoolHandle::load_file(&dmp).expect("load 073.dmp");
+        let gpu = GpuContext::new().expect("初始化 DX12 GPU 失败");
+        let ch = CharacterHandle::load_file(&boa).expect("加载测试角色失败");
+        let pool = MotionPoolHandle::load_file(&dmp).expect("加载测试动作失败");
 
-        let mut ren = DancerRenderer::new_headless(&gpu, 300, 420).expect("headless renderer");
+        let mut ren = DancerRenderer::new_headless(&gpu, 300, 420).expect("创建离屏渲染器失败");
         ren.upload_character(&gpu, &ch);
         let rgba = ren.render_to_rgba_vec(&gpu, &ch, Some(&pool), 24.0);
 
-        // Corner pixel (0,0) must be completely transparent (alpha == 0)
-        assert_eq!(rgba[3], 0, "Background corner must be transparent!");
+        // 左上角背景像素必须保持完全透明（alpha == 0）
+        assert_eq!(rgba[3], 0, "背景透明区域 Alpha 必须为 0");
 
-        // Count visible opaque dancer pixels
+        // 统计有效不透明角色像素，确保模型完整位于视口内
         let opaque_px = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
-        eprintln!("Rendered BoA_Black opaque pixels: {opaque_px} / {}", 300 * 420);
-        assert!(
-            opaque_px > 5000,
-            "Dancer must occupy substantial visible area, got only {opaque_px} pixels"
-        );
-
-        // Save verification PNG to scratch for visual inspection
-        let out_dir = Path::new(
-            r"C:\Users\xasr2\.gemini\antigravity\brain\cd7cc97a-2422-4b04-8ba8-83e3840f445f\scratch",
-        );
-        if out_dir.is_dir() {
-            let img = image::RgbaImage::from_raw(300, 420, rgba).unwrap();
-            let _ = img.save(out_dir.join("gpu_verify_boa_black.png"));
-        }
+        eprintln!("离屏 DX12 渲染可见像素: {opaque_px} / {}", 300 * 420);
+        assert!(opaque_px > 5000, "角色可见像素过少: {opaque_px}");
     }
 }

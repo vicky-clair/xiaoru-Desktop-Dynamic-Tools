@@ -1,46 +1,64 @@
+//! `.dcz` / `.dco` 3D 骨骼角色与道具网格解析器。
+//! 负责读取顶点骨骼局部坐标、SLERP 权重、UV、多材质索引表、19 根骨骼层级结构，
+//! 并自动在绑定姿态（Bind Pose）下重算平滑顶点法线。
+
 const std = @import("std");
 const container = @import("container.zig");
 const Cursor = container.Cursor;
 const ReadError = container.ReadError;
 
+/// 标准人形骨架固定骨骼数量（0 号为骨盆根骨骼，其余按拓扑顺序排列）。
 pub const BONE_COUNT: usize = 19;
 
+/// 子网格材质与三角形索引列表。
 pub const Material = struct {
+    /// 材质渲染标志位（如双面渲染 / Alpha 测试等）
     flags: [2]u8,
+    /// 贴图文件名（不含目录路径，通常对应同目录下的 `.bmp` / `.jpg` / `.tga` / `.png`）
     tex_name: []u8,
+    /// 扩展材质参数
     mat_param: u32,
+    /// 三角形顶点索引列表（每 3 个构成一个三角形）
     indices: []u16,
 };
 
+/// 单根骨骼的绑定姿态定义。
 pub const Bone = struct {
-    offset: [3]f32, // Parent-relative bind offset (in original units, ~mm)
-    parent: i16, // -1 for root (Bone 0)
-    world_bind: [3]f32, // Accumulated bind-pose world position
+    /// 相对父骨骼的绑定偏移（原始单位约毫米）
+    offset: [3]f32,
+    /// 父骨骼索引，`-1` 表示根骨骼（Bone 0）
+    parent: i16,
+    /// 沿拓扑链累加得到的绑定姿态世界坐标
+    world_bind: [3]f32,
 };
 
+/// 解析完成后的 3D 角色网格数据结构。
 pub const CharacterMesh = struct {
     allocator: std.mem.Allocator,
+    /// 资产版本号（`0x80` ~ `0x85`）
     version: u8,
+    /// 顶点总数
     vertex_count: usize,
-    /// Bone-local vertex positions [x, y, z] in original units (~mm)
+    /// 顶点在所属骨骼局部空间下的坐标 `[x, y, z]`（原始单位约毫米）
     local_positions: [][3]f32,
-    /// Smooth welded bind-pose normals (computed in bind pose, rotated into bone space)
+    /// 绑定姿态下按面法线累加归一化的平滑顶点法线
     bind_normals: [][3]f32,
-    /// Per-vertex owning bone index (0..18)
+    /// 每个顶点归属的骨骼索引（`0..18`）
     vertex_bone: []u8,
-    /// Per-vertex SLERP weight in [0.0, 1.0]
+    /// 每个顶点的关节球面插值权重，范围 `[0.0, 1.0]`
     slerp_weights: []f32,
-    /// Per-vertex UV [u, v]
+    /// 每个顶点的主贴图纹理坐标 `[u, v]`
     uvs: [][2]f32,
-    /// 19-bone skeleton
+    /// 19 根骨骼定义数组
     bones: [BONE_COUNT]Bone,
-    /// Submesh materials & triangle index lists
+    /// 子网格材质列表
     materials: []Material,
-    /// Lowest Y in bind pose (for grounding character feet at Y=0)
+    /// 绑定姿态下最低脚底 Y 坐标（用于将角色归一化接地）
     min_bind_y: f32,
-    /// Total height in bind pose (in original units)
+    /// 绑定姿态下角色总身高（原始单位）
     bind_height: f32,
 
+    /// 释放角色网格持有的全部堆内存。
     pub fn deinit(self: *CharacterMesh) void {
         self.allocator.free(self.local_positions);
         self.allocator.free(self.bind_normals);
@@ -55,6 +73,8 @@ pub const CharacterMesh = struct {
     }
 };
 
+/// 将量化有符号字节权重还原为 `[0.0, 1.0]` 浮点 SLERP 权重。
+/// 负数按 `|b| / 128`，非负数按 `b / 127` 缩放。
 fn decodeSlerpWeight(raw_b: i8) f32 {
     if (raw_b < 0) {
         return @as(f32, @floatFromInt(-@as(i32, raw_b))) * 0.0078125;
@@ -63,6 +83,7 @@ fn decodeSlerpWeight(raw_b: i8) f32 {
     }
 }
 
+/// 解析 `.dcz` / `.dco` 原始文件内容并构造 `CharacterMesh`。
 pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMesh {
     const stripped = container.stripTrailer(raw_file);
     const dec = try container.deobfuscateAndInflate(allocator, stripped);
@@ -72,6 +93,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
     const ver = try c.readU8();
     if (ver < 0x80 or ver > 0x85) return ReadError.UnsupportedVersion;
 
+    // 跳过高版本头部扩展元数据与附加块
     if (ver > 0x81) {
         try container.skipRestrictionMeta(&c);
         _ = try c.readStrU16();
@@ -85,7 +107,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         try c.skip(clen);
     }
 
-    // Vertices (bone-local i16 triples)
+    // 1. 读取顶点局部坐标（每个顶点为 3 个 i16 分量）
     const vcoords = try c.readU32();
     const vcount: usize = vcoords / 3;
 
@@ -110,7 +132,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         local_positions[i] = .{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
     }
 
-    // Per-vertex SLERP weights
+    // 2. 读取逐顶点 SLERP 权重
     const wcount = try c.readU32();
     for (0..wcount) |i| {
         const b = try c.readI8();
@@ -119,7 +141,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         }
     }
 
-    // UV1 (interleaved [u, v] pairs)
+    // 3. 读取主贴图 UV 坐标（v0x80 为 u8 量化，v0x81+ 为 f32 浮点）
     const uv1_count = try c.readU32();
     if (ver < 0x81) {
         const raw_uv = try c.readBytes(uv1_count);
@@ -142,11 +164,11 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         if (uv1_count % 2 == 1) _ = try c.readF32();
     }
 
-    // UV2 (secondary, skip)
+    // 跳过第二套辅助 UV 通道
     const uv2_count = try c.readU32();
     try c.skip(if (ver < 0x81) uv2_count else uv2_count * 4);
 
-    // Materials (FUN_0043d980)
+    // 4. 读取多材质子网格定义与三角形索引
     const mat_count = try c.readU16();
     const materials = try allocator.alloc(Material, mat_count);
     var mat_loaded: usize = 0;
@@ -179,7 +201,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         mat_loaded += 1;
     }
 
-    // Bones (19 bones)
+    // 5. 读取 19 根骨骼局部偏移与父骨骼索引
     var bones: [BONE_COUNT]Bone = undefined;
     for (&bones) |*b| {
         b.* = .{
@@ -203,7 +225,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         }
     }
 
-    // Accumulate bind-pose world origins (topological order is 0..18)
+    // 按拓扑顺序累加每根骨骼在绑定姿态下的世界原点
     for (0..BONE_COUNT) |bi| {
         const p = bones[bi].parent;
         if (p < 0) {
@@ -218,7 +240,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         }
     }
 
-    // Per-bone vertex assignment lists
+    // 6. 读取每根骨骼所辖顶点列表，写入逐顶点归属骨骼表
     for (0..bone_count) |bi| {
         const vc = try c.readU16();
         for (0..vc) |_| {
@@ -229,7 +251,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         }
     }
 
-    // Recompute smooth bind-pose vertex normals (matching FUN_0042fd30 + FUN_0043d300)
+    // 7. 计算绑定姿态世界坐标、包围盒高度与平滑顶点法线
     const bind_world = try allocator.alloc([3]f32, vcount);
     defer allocator.free(bind_world);
 
@@ -252,7 +274,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         max_y = 1600;
     }
 
-    // Accumulate face normals per vertex
+    // 遍历全部材质三角形，将单位面法线累加至 3 个顶点实现平滑着色
     for (materials) |m| {
         var t: usize = 0;
         while (t + 2 < m.indices.len) : (t += 3) {
@@ -282,7 +304,7 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         }
     }
 
-    // Normalize accumulated normals
+    // 归一化逐顶点法线，退化顶点回退为向上法线 (0, 1, 0)
     for (0..vcount) |i| {
         const n = bind_normals[i];
         const len = @sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);

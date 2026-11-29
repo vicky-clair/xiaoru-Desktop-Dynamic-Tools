@@ -1,3 +1,11 @@
+//! Xiaoru Desktop Dynamic Tools 主程序入口与事件循环调度中心。
+//! 协调以下子系统在单线程消息循环与后台扫描线程间低占用协作：
+//! - 桌面透明 3D 跳舞人偶窗口（DirectX 12 离屏渲染 + Win32 Layered Alpha）；
+//! - WASAPI 音频播放与 `.dsq` 整曲节拍编舞同步；
+//! - 海量图片壁纸异步扫描与定时轮播；
+//! - 常驻系统托盘图标与 Bing 风格迷你弹出控制面板；
+//! - 全屏独占游戏/视频自动节能暂停与内存工作集裁剪。
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
@@ -22,7 +30,7 @@ use crate::panel::{PanelTelemetry, TrayPanel};
 use crate::renderer::{DancerRenderer, GpuContext};
 use crate::state::{AppConfig, AssetCatalog};
 use crate::tray::{TrayController, UserEvent};
-use crate::wallpaper::{apply_os_wallpaper, scan_wallpaper_sources, WallpaperPlaylist};
+use crate::wallpaper::{WallpaperPlaylist, apply_os_wallpaper, scan_wallpaper_sources};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -35,11 +43,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+/// 3D 桌面人偶 1.0x 默认逻辑窗口尺寸（像素）
 const BASE_DANCER_W: f32 = 300.0;
 const BASE_DANCER_H: f32 = 420.0;
+/// 托盘迷你控制面板逻辑窗口尺寸（像素）
 const PANEL_W: f64 = 384.0;
-const PANEL_H: f64 = 660.0;
+const PANEL_H: f64 = 668.0;
 
+/// 应用主状态机，统一持有窗口、渲染器、音频、编舞、壁纸轮播与持久化配置。
 struct App {
     proxy: EventLoopProxy<UserEvent>,
     cfg: AppConfig,
@@ -405,25 +416,26 @@ impl App {
         self.set_toast("已将桌面人偶居中到主屏幕".to_string());
     }
 
+    /// 打开多选文件对话框导入单张或多张壁纸图片。
     fn pick_and_import_wallpaper_files(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
             .set_title("导入一张或多张壁纸图片 (支持多选轮播)")
             .add_filter("图片文件", &["jpg", "jpeg", "png", "bmp", "webp"])
             .pick_files()
+            && let Some(first) = paths.first().cloned()
         {
-            if let Some(first) = paths.first().cloned() {
-                let count = paths.len();
-                self.cfg.add_wallpaper_files(paths);
-                if count > 1 && !self.cfg.slideshow_enabled {
-                    self.cfg.slideshow_enabled = true;
-                    self.cfg.save();
-                }
-                self.apply_wallpaper(first);
-                self.trigger_wallpaper_scan();
+            let count = paths.len();
+            self.cfg.add_wallpaper_files(paths);
+            if count > 1 && !self.cfg.slideshow_enabled {
+                self.cfg.slideshow_enabled = true;
+                self.cfg.save();
             }
+            self.apply_wallpaper(first);
+            self.trigger_wallpaper_scan();
         }
     }
 
+    /// 打开目录选择框添加壁纸文件夹并启动后台异步索引。
     fn pick_and_import_wallpaper_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
             .set_title("选择壁纸文件夹 (支持海量图片递归扫描与轮播)")
@@ -439,10 +451,11 @@ impl App {
         }
     }
 
+    /// 打开文件对话框导入单个 3D 角色模型（`.dcz` / `.dco`）。
     fn pick_and_import_character(&mut self) {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("导入 3D 人偶文件 (.dcz / .dco)")
-            .add_filter("iDance 3D 人偶", &["dcz", "dco"]);
+            .set_title("导入 3D 人偶模型 (.dcz / .dco)")
+            .add_filter("3D 角色模型", &["dcz", "dco"]);
         if let Some(root) = &self.catalog.default_asset_root {
             let cdir = root.join("Characters");
             if cdir.is_dir() {
@@ -454,10 +467,11 @@ impl App {
         }
     }
 
+    /// 打开文件对话框导入单段骨骼动作库（`.dmp`）。
     fn pick_and_import_motion(&mut self) {
         let mut dlg = rfd::FileDialog::new()
             .set_title("导入单段舞蹈动作库 (.dmp)")
-            .add_filter("iDance 动作库", &["dmp"]);
+            .add_filter("骨骼动作库", &["dmp"]);
         if let Some(root) = &self.catalog.default_asset_root {
             let mdir = root.join("Motions");
             if mdir.is_dir() {
@@ -469,10 +483,11 @@ impl App {
         }
     }
 
+    /// 打开文件对话框导入整曲编舞序列（`.dsq`），自动匹配原曲音频与所需动作池。
     fn pick_and_import_sequence(&mut self) {
         let mut dlg = rfd::FileDialog::new()
             .set_title("导入整曲舞蹈序列 (.dsq，自动匹配配乐与全套动作)")
-            .add_filter("iDance 整曲序列", &["dsq"]);
+            .add_filter("整曲编舞序列", &["dsq"]);
         if let Some(root) = &self.catalog.default_asset_root {
             let sdir = root.join("Sequences");
             if sdir.is_dir() {
@@ -484,6 +499,7 @@ impl App {
         }
     }
 
+    /// 打开文件对话框导入本地音乐覆盖当前伴奏。
     fn pick_and_import_custom_music(&mut self) {
         let mut dlg = rfd::FileDialog::new()
             .set_title("导入本地音乐伴奏 (.mp3 / .wav / .flac / .ogg / .emp)")
@@ -499,9 +515,10 @@ impl App {
         }
     }
 
+    /// 关联外部资产目录并重建全量索引（人偶 / 舞曲 / 动作 / 音频）。
     fn pick_and_import_asset_folder(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("选择人偶与舞曲资产目录 (例如 importable_assets)");
+        let mut dlg =
+            rfd::FileDialog::new().set_title("选择人偶与舞曲资产目录 (例如 importable_assets)");
         if let Some(root) = &self.catalog.default_asset_root {
             dlg = dlg.set_directory(root);
         }
@@ -515,15 +532,15 @@ impl App {
                 self.catalog.motions.len(),
                 self.catalog.sounds.len()
             );
-            if self.character.is_none() {
-                if let Some(p) = self.catalog.pick_default_character() {
-                    self.load_character_path(p);
-                }
+            if self.character.is_none()
+                && let Some(p) = self.catalog.pick_default_character()
+            {
+                self.load_character_path(p);
             }
-            if self.sequence.is_none() {
-                if let Some(p) = self.catalog.pick_default_sequence() {
-                    self.load_sequence_path(p, true);
-                }
+            if self.sequence.is_none()
+                && let Some(p) = self.catalog.pick_default_sequence()
+            {
+                self.load_sequence_path(p, true);
             }
             self.set_toast(msg);
         }
@@ -585,7 +602,7 @@ impl ApplicationHandler<UserEvent> for App {
         let init_w = (BASE_DANCER_W * self.cfg.dancer_scale).round() as u32;
         let init_h = (BASE_DANCER_H * self.cfg.dancer_scale).round() as u32;
         let dancer_attrs = WindowAttributes::default()
-            .with_title("Desktop Dancer")
+            .with_title("Xiaoru Desktop Dynamic Tools - 3D Dancer")
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(self.cfg.dancer_visible)
@@ -610,24 +627,24 @@ impl ApplicationHandler<UserEvent> for App {
             DancerRenderer::new(&gpu, dancer_hwnd, dancer_sz.width, dancer_sz.height)
                 .expect("创建桌面人偶渲染器失败");
 
-        if let Some(cpath) = self.cfg.selected_character.clone() {
-            if let Ok(ch) = CharacterHandle::load_file(&cpath) {
-                dancer_renderer.upload_character(&gpu, &ch);
-                self.character = Some(ch);
-            }
+        if let Some(cpath) = self.cfg.selected_character.clone()
+            && let Ok(ch) = CharacterHandle::load_file(&cpath)
+        {
+            dancer_renderer.upload_character(&gpu, &ch);
+            self.character = Some(ch);
         }
-        if let Some(mpath) = self.cfg.selected_motion.clone() {
-            if let Ok(pool) = MotionPoolHandle::load_file(&mpath) {
-                if self.cfg.selected_clip_idx >= pool.clip_count {
-                    self.cfg.selected_clip_idx = 0;
-                }
-                self.motion = Some(pool);
+        if let Some(mpath) = self.cfg.selected_motion.clone()
+            && let Ok(pool) = MotionPoolHandle::load_file(&mpath)
+        {
+            if self.cfg.selected_clip_idx >= pool.clip_count {
+                self.cfg.selected_clip_idx = 0;
             }
+            self.motion = Some(pool);
         }
 
-        // Compact Bing Wallpaper-style tray popover window
+        // 创建 Bing 风格紧凑托盘控制面板窗口
         let panel_attrs = WindowAttributes::default()
-            .with_title("舞韵壁纸 & 桌面人偶")
+            .with_title("Xiaoru Desktop Dynamic Tools")
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(self.show_panel_on_start)
@@ -664,18 +681,18 @@ impl ApplicationHandler<UserEvent> for App {
         self.panel = Some(panel);
         self.tray = Some(tray);
 
-        // Start initial .dsq song (with music) or custom music if configured
-        if let Some(custom_mp3) = self.cfg.custom_music_path.clone() {
-            if custom_mp3.exists() {
-                self.load_custom_music_path(custom_mp3);
-            }
-        } else if let Some(seq_path) = self.cfg.selected_sequence.clone() {
-            if seq_path.exists() {
-                self.load_sequence_path(seq_path, true);
-            }
+        // 自动启动初始 `.dsq` 整曲音乐舞蹈或用户自定义伴奏
+        if let Some(custom_mp3) = self.cfg.custom_music_path.clone()
+            && custom_mp3.exists()
+        {
+            self.load_custom_music_path(custom_mp3);
+        } else if let Some(seq_path) = self.cfg.selected_sequence.clone()
+            && seq_path.exists()
+        {
+            self.load_sequence_path(seq_path, true);
         }
 
-        // Render initial frame immediately so the layered window is visible right away
+        // 立即提交首帧画面，确保启动后透明桌面人偶第一时间可见
         self.render_dancer_now();
     }
 
@@ -700,10 +717,11 @@ impl ApplicationHandler<UserEvent> for App {
                     self.cfg.current_wallpaper.as_deref(),
                     self.cfg.slideshow_shuffle,
                 );
-                if total > 0 && !had_current {
-                    if let Some(first) = self.playlist.step_next(self.cfg.slideshow_shuffle) {
-                        self.apply_wallpaper(first);
-                    }
+                if total > 0
+                    && !had_current
+                    && let Some(first) = self.playlist.step_next(self.cfg.slideshow_shuffle)
+                {
+                    self.apply_wallpaper(first);
                 }
                 self.reset_slideshow_timer();
                 self.set_toast(format!("壁纸图库扫描完成：共 {total} 张图片"));
@@ -783,10 +801,10 @@ impl ApplicationHandler<UserEvent> for App {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    if !self.cfg.click_through {
-                        if let Some(w) = &self.dancer_window {
-                            let _ = w.drag_window();
-                        }
+                    if !self.cfg.click_through
+                        && let Some(w) = &self.dancer_window
+                    {
+                        let _ = w.drag_window();
                     }
                 }
                 WindowEvent::MouseInput {
@@ -877,12 +895,12 @@ impl ApplicationHandler<UserEvent> for App {
                         self.reset_slideshow_timer();
                         self.set_toast("已清空壁纸轮播图库".to_string());
                     }
-                    if let Some(idx) = actions.remove_wallpaper_folder {
-                        if idx < self.cfg.wallpaper_folders.len() {
-                            self.cfg.wallpaper_folders.remove(idx);
-                            self.cfg.save();
-                            self.trigger_wallpaper_scan();
-                        }
+                    if let Some(idx) = actions.remove_wallpaper_folder
+                        && idx < self.cfg.wallpaper_folders.len()
+                    {
+                        self.cfg.wallpaper_folders.remove(idx);
+                        self.cfg.save();
+                        self.trigger_wallpaper_scan();
                     }
                     if actions.refresh_wallpaper_library {
                         self.set_toast("正在重新扫描壁纸图库...".to_string());
@@ -900,10 +918,10 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(wp) = actions.apply_wallpaper_path {
                         self.apply_wallpaper(wp);
                     }
-                    if actions.wallpaper_fit_changed {
-                        if let Some(wp) = self.cfg.current_wallpaper.clone() {
-                            self.apply_wallpaper(wp);
-                        }
+                    if actions.wallpaper_fit_changed
+                        && let Some(wp) = self.cfg.current_wallpaper.clone()
+                    {
+                        self.apply_wallpaper(wp);
                     }
                     if actions.slideshow_changed {
                         self.reset_slideshow_timer();
@@ -969,10 +987,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 _ => {
-                    if self.panel_visible {
-                        if let Some(p) = &self.panel {
-                            p.window.request_redraw();
-                        }
+                    if self.panel_visible
+                        && let Some(p) = &self.panel
+                    {
+                        p.window.request_redraw();
                     }
                 }
             }
@@ -1008,7 +1026,10 @@ impl ApplicationHandler<UserEvent> for App {
 
             // Handle song completion (loop or auto-next .dsq)
             if self.audio.is_finished() && !self.cfg.dancer_paused && !self.fullscreen_auto_paused {
-                if self.sequence.is_some() && self.cfg.music_auto_next && self.catalog.sequences.len() > 1 {
+                if self.sequence.is_some()
+                    && self.cfg.music_auto_next
+                    && self.catalog.sequences.len() > 1
+                {
                     self.step_sequence(false);
                 } else {
                     let _ = self.audio.restart_current();
@@ -1030,10 +1051,7 @@ impl ApplicationHandler<UserEvent> for App {
         let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
 
         if now >= self.next_frame_at {
-            let dt = now
-                .duration_since(self.last_tick)
-                .as_secs_f32()
-                .min(0.1);
+            let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
             self.last_tick = now;
 
             if dancer_active {
@@ -1064,17 +1082,17 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             } else {
                 self.effective_fps = 0.0;
-                if self.cfg.dancer_visible {
-                    if let Some(w) = &self.dancer_window {
-                        w.request_redraw();
-                    }
+                if self.cfg.dancer_visible
+                    && let Some(w) = &self.dancer_window
+                {
+                    w.request_redraw();
                 }
             }
 
-            if self.panel_visible {
-                if let Some(p) = &self.panel {
-                    p.window.request_redraw();
-                }
+            if self.panel_visible
+                && let Some(p) = &self.panel
+            {
+                p.window.request_redraw();
             }
 
             self.next_frame_at = now + frame_interval;

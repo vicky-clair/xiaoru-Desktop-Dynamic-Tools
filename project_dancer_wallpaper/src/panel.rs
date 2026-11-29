@@ -1,3 +1,9 @@
+//! Bing Wallpaper 风格紧凑系统托盘控制面板（`egui` + `wgpu`）。
+//! 分为三大功能卡片：
+//! 1. 壁纸与海量图库轮播（缩略图预览、上下张/随机、轮播间隔、5 种适配模式、图源管理）；
+//! 2. 舞曲音乐与整曲编舞（`.dsq` 搜索切歌、外部导入、本地音乐覆盖、自动连播、音量/静音与进度条）；
+//! 3. 桌面 3D 人偶与单段动作（显示/暂停/穿透/置顶、人偶与单段动作筛选、缩放/透明度/旋转/帧率节能）。
+
 use crate::dcomp::trim_working_set;
 use crate::renderer::GpuContext;
 use crate::state::{AppConfig, AssetCatalog};
@@ -7,6 +13,7 @@ use std::sync::Arc;
 use winit::event::WindowEvent;
 use winit::window::Window;
 
+/// 单帧 UI 渲染期间收集的用户交互动作，交由主应用层统一执行。
 #[derive(Debug, Default)]
 pub struct PanelActions {
     pub close_panel: bool,
@@ -41,6 +48,7 @@ pub struct PanelActions {
     pub quit_app: bool,
 }
 
+/// 控制面板顶部与卡片展示所需的只读运行状态遥测快照。
 pub struct PanelTelemetry {
     pub clip_count: u32,
     pub mem_mb: f32,
@@ -56,6 +64,7 @@ pub struct PanelTelemetry {
     pub in_sequence_mode: bool,
 }
 
+/// 系统托盘弹出控制面板实例（持有独立的 `wgpu::Surface` 与 `egui` 上下文）。
 pub struct TrayPanel {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -156,6 +165,8 @@ impl TrayPanel {
             .consumed
     }
 
+    /// 按需生成当前壁纸的 420×236 缩略图纹理；解码完毕立即释放原图并回收工作集内存，
+    /// 防止浏览 8K/12K 高分辨率壁纸时进程内存虚高。
     fn ensure_wallpaper_preview(&mut self, path: Option<&Path>) {
         let Some(p) = path else {
             self.wp_preview_path = None;
@@ -172,15 +183,11 @@ impl TrayPanel {
             let thumb = img.thumbnail(420, 236).to_rgba8();
             drop(img);
             let (w, h) = thumb.dimensions();
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                [w as usize, h as usize],
-                thumb.as_raw(),
-            );
-            let handle = self.egui_ctx.load_texture(
-                "wp_preview",
-                color_img,
-                egui::TextureOptions::LINEAR,
-            );
+            let color_img =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], thumb.as_raw());
+            let handle =
+                self.egui_ctx
+                    .load_texture("wp_preview", color_img, egui::TextureOptions::LINEAR);
             self.wp_preview_tex = Some(handle);
             trim_working_set();
         }
@@ -208,34 +215,34 @@ impl TrayPanel {
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
-                    // ================= HEADER =================
+                    // ================= 顶部标题栏与运行状态 =================
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("舞韵壁纸")
-                                .size(16.0)
+                            egui::RichText::new("Xiaoru Dynamic Tools")
+                                .size(15.0)
                                 .strong()
                                 .color(egui::Color32::from_rgb(240, 245, 255)),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "· {:.0} MB · {:.0} FPS{}",
-                                tel.mem_mb,
-                                tel.effective_fps,
-                                if tel.auto_paused { " (全屏节能)" } else { "" }
-                            ))
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(138, 154, 178)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("缩回托盘")
-                                .on_hover_text("隐藏面板到托盘 (双击托盘随时打开)")
+                                .on_hover_text("隐藏面板到托盘 (单击/双击托盘随时打开)")
                                 .clicked()
                             {
                                 actions.close_panel = true;
                             }
                         });
                     });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Xiaoru Desktop Dynamic Tools · {:.0} MB · {:.0} FPS{}",
+                            tel.mem_mb,
+                            tel.effective_fps,
+                            if tel.auto_paused { " (全屏节能暂停)" } else { "" }
+                        ))
+                        .size(10.5)
+                        .color(egui::Color32::from_rgb(138, 154, 178)),
+                    );
 
                     ui.add_space(6.0);
 
@@ -549,7 +556,7 @@ impl TrayPanel {
                                         .show_ui(ui, |ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut self.seq_filter)
-                                                    .hint_text("搜索 236 首舞曲..."),
+                                                    .hint_text("搜索舞曲名称..."),
                                             );
                                             let flt = self.seq_filter.to_ascii_lowercase();
                                             for entry in &catalog.sequences {
@@ -652,14 +659,13 @@ impl TrayPanel {
                                             },
                                         );
                                     });
-                                    if let Some(d) = tel.audio_dur_secs {
-                                        if d > 0.5 {
-                                            let frac = (tel.audio_pos_secs / d).clamp(0.0, 1.0);
-                                            ui.add(
-                                                egui::ProgressBar::new(frac)
-                                                    .desired_height(4.0),
-                                            );
-                                        }
+                                    if let Some(d) = tel.audio_dur_secs
+                                        && d > 0.5
+                                    {
+                                        let frac = (tel.audio_pos_secs / d).clamp(0.0, 1.0);
+                                        ui.add(
+                                            egui::ProgressBar::new(frac).desired_height(4.0),
+                                        );
                                     }
                                 }
                             });
@@ -993,6 +999,7 @@ impl TrayPanel {
     }
 }
 
+/// 统一深色圆角卡片容器样式。
 fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(egui::Color32::from_rgb(33, 36, 44))
@@ -1001,6 +1008,7 @@ fn card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(10))
 }
 
+/// 配置类 Windows 11 深色主题与微软蓝高亮配色。
 fn configure_bing_dark_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_corner_radius = egui::CornerRadius::same(10);
@@ -1011,6 +1019,7 @@ fn configure_bing_dark_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+/// 加载 Windows 系统内置中文字体（优先微软雅黑），避免中文界面出现方块乱码。
 fn configure_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = [

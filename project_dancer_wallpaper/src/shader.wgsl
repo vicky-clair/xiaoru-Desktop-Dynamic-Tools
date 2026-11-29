@@ -1,7 +1,11 @@
+// Xiaoru Desktop Dynamic Tools — 3D 桌面人偶着色器（WGSL）
+// 采用柔和三点棚拍光照与预乘 Alpha（Premultiplied Alpha）输出，
+// 配合 Win32 UpdateLayeredWindow(ULW_ALPHA) 实现无白边逐像素透明桌面合成。
+
 struct Uniforms {
-    mvp: mat4x4<f32>,
-    model_rot: mat4x4<f32>,
-    opacity_pad: vec4<f32>, // x = opacity
+    mvp: mat4x4<f32>,         // 模型-视图-投影变换矩阵
+    model_rot: mat4x4<f32>,   // 角色水平自转矩阵（用于变换法线方向）
+    opacity_pad: vec4<f32>,   // x 分量存储全局不透明度 [0.1, 1.0]
 };
 
 @group(0) @binding(0)
@@ -38,7 +42,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_diffuse, s_diffuse, in.uv);
     let n = normalize(in.world_normal);
 
-    // Soft studio 3-point lighting tailored for legacy diffuse-only character textures
+    // 针对纯漫反射贴图调校的三点棚拍补光（主光 + 侧补光 + 轮廓背光 + 环境光）
     let key_dir = normalize(vec3<f32>(0.45, 0.72, 0.65));
     let fill_dir = normalize(vec3<f32>(-0.6, 0.25, 0.45));
     let rim_dir = normalize(vec3<f32>(0.0, 0.4, -0.9));
@@ -52,6 +56,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rgb = tex.rgb * lit;
     let alpha = clamp(tex.a * u.opacity_pad.x, 0.0, 1.0);
 
-    // Premultiplied alpha output for zero-halo Windows DirectComposition blending
+    // 输出预乘 Alpha 颜色，避免半透明边缘出现灰白光晕
     return vec4<f32>(rgb * alpha, alpha);
 }

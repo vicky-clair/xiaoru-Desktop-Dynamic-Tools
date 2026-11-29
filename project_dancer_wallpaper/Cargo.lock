@@ -782,29 +782,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
-name = "dancer-wallpaper"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "directories",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "glam",
- "image",
- "pollster",
- "raw-window-handle",
- "rfd",
- "rodio",
- "serde",
- "serde_json",
- "tray-icon",
- "wgpu",
- "windows 0.58.0",
- "winit",
-]
-
-[[package]]
 name = "dasp_sample"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4870,6 +4847,29 @@ name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
+
+[[package]]
+name = "xiaoru-desktop-dynamic-tools"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "directories",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "glam",
+ "image",
+ "pollster",
+ "raw-window-handle",
+ "rfd",
+ "rodio",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "wgpu",
+ "windows 0.58.0",
+ "winit",
+]
 
 [[package]]
 name = "xkbcommon-dl"

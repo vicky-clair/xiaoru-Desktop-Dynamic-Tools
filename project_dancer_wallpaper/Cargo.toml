@@ -1,22 +1,29 @@
 [package]
-name = "dancer-wallpaper"
+name = "xiaoru-desktop-dynamic-tools"
 version = "0.3.0"
 edition = "2024"
-description = "Low-overhead Windows 10/11 Desktop Wallpaper Slideshow & Legacy 3D Music Dancer Tool (Rust + Zig)"
+description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 桌面壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
 
 [dependencies]
+# GPU 离屏渲染与窗口事件循环
 wgpu = "24.0"
 winit = "0.30"
+# 轻量级即时模式控制面板 UI
 egui = "0.31"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
+# 系统托盘与原生文件对话框
 tray-icon = "0.20"
 rfd = "0.15"
+# WASAPI 音频播放与多格式解码
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-vorbis", "symphonia-aac"] }
+# 壁纸与模型贴图解码
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tga", "webp"] }
+# 3D 矩阵数学、零拷贝字节转换与阻塞执行器
 glam = "0.29"
 bytemuck = { version = "1.21", features = ["derive"] }
 pollster = "0.4"
+# 持久化配置与标准目录
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 directories = "5.0"
@@ -26,15 +33,11 @@ raw-window-handle = "0.6"
 version = "0.58"
 features = [
     "Win32_Foundation",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Registry",
-    "Win32_System_Com",
-    "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ]

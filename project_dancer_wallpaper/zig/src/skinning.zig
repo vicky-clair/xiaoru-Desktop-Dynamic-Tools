@@ -1,22 +1,27 @@
+//! 基于 `@Vector(4, f32)` SIMD 的 19 骨骼正向运动学（FK）与逐顶点 SLERP 蒙皮求值内核。
+//! 输出紧凑的 32 字节 GPU 顶点结构，可直接零拷贝上传至 `wgpu` 顶点缓冲区。
+
 const std = @import("std");
 const dcz = @import("dcz.zig");
 const motion = @import("motion.zig");
 
+/// 4 分量单精度浮点 SIMD 向量，用于四元数 `(x, y, z, w)` 并行运算。
 pub const Vec4 = @Vector(4, f32);
 pub const BONE_COUNT = dcz.BONE_COUNT;
 
-/// GPU vertex format written directly by Zig SIMD skinning for wgpu upload (32 bytes, 16-byte aligned).
+/// 写入 GPU 顶点缓冲区的蒙皮顶点格式（32 字节，C 布局对齐，与 WGSL `VertexIn` 一一对应）。
 pub const GpuVertex = extern struct {
     pos: [3]f32,
     normal: [3]f32,
     uv: [2]f32,
 };
 
+/// 单位四元数 `(0, 0, 0, 1)`，表示无旋转。
 inline fn qIdentity() Vec4 {
     return .{ 0.0, 0.0, 0.0, 1.0 };
 }
 
-/// Hamilton product q1 * q2 in (x, y, z, w) layout (matches FUN_00419240).
+/// 四元数哈密顿乘积 `a * b`（存储顺序为 `x, y, z, w`）。
 pub inline fn qMul(a: Vec4, b: Vec4) Vec4 {
     const ax = a[0];
     const ay = a[1];
@@ -34,7 +39,7 @@ pub inline fn qMul(a: Vec4, b: Vec4) Vec4 {
     };
 }
 
-/// Rotate 3D vector v by unit quaternion q: q * (v, 0) * q^-1 (matches FUN_004196d0).
+/// 使用单位四元数 `q` 旋转三维向量 `v`（等价于 `q * (v, 0) * q^-1`）。
 pub inline fn qRotateVec(q: Vec4, v: [3]f32) [3]f32 {
     const qx = q[0];
     const qy = q[1];
@@ -57,7 +62,8 @@ pub inline fn qRotateVec(q: Vec4, v: [3]f32) [3]f32 {
     };
 }
 
-/// Shortest-arc SLERP(a, b, t) for unit quaternions.
+/// 单位四元数最短弧球面线性插值 `SLERP(a, b, t)`。
+/// 当夹角极小（`dot > 0.9995`）时自动退化为 NLERP 以避免除零并提升数值稳定性。
 pub fn qSlerp(a: Vec4, b_in: Vec4, t: f32) Vec4 {
     var b = b_in;
     var dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
@@ -85,8 +91,10 @@ pub fn qSlerp(a: Vec4, b_in: Vec4, t: f32) Vec4 {
     return qIdentity();
 }
 
-/// Evaluate character pose at continuous frame time `frame_f` (with SLERP frame interpolation)
-/// or bind pose when `clip_opt == null`, writing scaled meters (`0.001`) centered at Y>=0 into `out_verts`.
+/// 在连续浮点帧时刻 `frame_f` 求值角色蒙皮顶点并写入 `out_verts`。
+/// - 若 `clip_opt == null`，按默认绑定姿态（Bind Pose）输出；
+/// - 否则在相邻整数帧间进行根位移线性插值与 19 根骨骼四元数 SLERP 插值，
+///   最终将角色归一化至身高 1.0 单位并垂直居中于 `[-0.5, +0.5]`。
 pub fn evaluatePose(
     mesh: *const dcz.CharacterMesh,
     clip_opt: ?*const motion.MotionClip,
@@ -113,15 +121,15 @@ pub fn evaluatePose(
             const raw_ry = r0[1] + (r1[1] - r0[1]) * alpha;
             const raw_rz = r0[2] + (r1[2] - r0[2]) * alpha;
 
-            // Proportionally retarget stage-space root translation into character-local scale:
-            // Legacy .dmp standing pelvis height is ~2450 units while character leg length is |min_bind_y| (~850 units).
+            // 将舞台空间根节点位移按角色腿长比例重定向至桌面局部尺度：
+            // 原始动作库站立骨盆高度约 2450 单位，而角色模型腿长 |min_bind_y| 约 850 单位
             const leg_len = @max(@abs(mesh.min_bind_y), 400.0);
             const root_scale: f32 = if (clip.ref_root[1] > 100.0)
                 leg_len / clip.ref_root[1]
             else
                 1.0;
 
-            // Keep horizontal sway subtle & bounded so stage-walking moves never leave the desktop overlay window
+            // 限制水平摇摆幅度在身高 16% 内，避免大步走位动作移出透明桌面视口
             const max_horiz = mesh.bind_height * 0.16;
             const dx = std.math.clamp((raw_rx - clip.ref_root[0]) * root_scale * 0.45, -max_horiz, max_horiz);
             const dz = std.math.clamp((raw_rz - clip.ref_root[2]) * root_scale * 0.35, -max_horiz, max_horiz);
@@ -140,7 +148,7 @@ pub fn evaluatePose(
         for (&local_q) |*q| q.* = qIdentity();
     }
 
-    // Forward Kinematics for 19 bones (matches FUN_00423b80 -> FUN_00424150..004249c0)
+    // 19 根骨骼前向运动学（Forward Kinematics），按拓扑顺序 0..18 递推世界旋转与位移
     var world_q: [BONE_COUNT]Vec4 = undefined;
     var parent_q: [BONE_COUNT]Vec4 = undefined;
     var world_p: [BONE_COUNT][3]f32 = undefined;
@@ -168,11 +176,11 @@ pub fn evaluatePose(
         }
     }
 
-    // Scale to meters (~1.6m tall) and ground feet at Y=0
+    // 归一化缩放系数与接地偏移量
     const scale: f32 = 1.0 / mesh.bind_height;
     const y_shift: f32 = -mesh.min_bind_y;
 
-    // Per-vertex SLERP skinning (exact match to FUN_004238c0)
+    // 逐顶点关节权重 SLERP 蒙皮（w≈1 直接复用骨骼世界四元数，关节过渡顶点按权重插值）
     const n = @min(mesh.vertex_count, out_verts.len);
     for (0..n) |i| {
         const b = mesh.vertex_bone[i];
@@ -189,7 +197,7 @@ pub fn evaluatePose(
         out_verts[i] = .{
             .pos = .{
                 (bp[0] + rp[0]) * scale,
-                (bp[1] + rp[1] + y_shift) * scale - 0.5, // Center vertically around [-0.5, +0.5]
+                (bp[1] + rp[1] + y_shift) * scale - 0.5, // 垂直居中至 [-0.5, +0.5]
                 (bp[2] + rp[2]) * scale,
             },
             .normal = rn,

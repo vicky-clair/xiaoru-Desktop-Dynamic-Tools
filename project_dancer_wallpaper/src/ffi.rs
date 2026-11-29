@@ -1,7 +1,12 @@
+//! Rust ↔ Zig (`doll_core`) 安全 FFI 封装层。
+//! 通过 RAII 句柄管理由 Zig 堆分配的 3D 角色网格、骨骼动作库与整曲编舞序列，
+//! 并提供贴图路径大小写无关解析及 `.txt` 翻页动画贴图脚本解析。
+
 use bytemuck::{Pod, Zeroable};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+/// 与 Zig `skinning.GpuVertex` 及 WGSL `VsIn` 严格对齐的 32 字节 GPU 顶点结构。
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GpuVertex {
@@ -10,6 +15,7 @@ pub struct GpuVertex {
     pub uv: [f32; 2],
 }
 
+/// C ABI 材质描述结构（仅在加载期临时读取，随即复制为 Rust 托管结构）。
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 struct CMaterialInfo {
@@ -21,6 +27,7 @@ struct CMaterialInfo {
     index_count: u32,
 }
 
+/// `.dsq` 编舞序列对动作库的外部引用 `(pool_id, entry_idx)`。
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct PoolRef {
@@ -29,6 +36,7 @@ pub struct PoolRef {
     pub _pad: u16,
 }
 
+/// `.dsq` 压缩后的连续动作段落描述。
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct SeqSegment {
@@ -38,7 +46,6 @@ pub struct SeqSegment {
     pub _pad: u16,
 }
 
-#[allow(dead_code)]
 unsafe extern "C" {
     fn doll_load_dcz(data_ptr: *const u8, data_len: usize) -> *mut c_void;
     fn doll_free_dcz(mesh: *mut c_void);
@@ -52,7 +59,6 @@ unsafe extern "C" {
     fn doll_dmp_clip_count(pool: *const c_void) -> u32;
     fn doll_dmp_clip_frames(pool: *const c_void, clip_idx: u32) -> u32;
     fn doll_dmp_clip_entry_idx(pool: *const c_void, clip_idx: u32) -> u16;
-    fn doll_dmp_clip_beat_span(pool: *const c_void, clip_idx: u32) -> u8;
 
     fn doll_load_dsq(data_ptr: *const u8, data_len: usize) -> *mut c_void;
     fn doll_free_dsq(seq: *mut c_void);
@@ -75,18 +81,19 @@ unsafe extern "C" {
     );
 }
 
+/// 对 `.emp` 封装音频字节切片执行内存原地解码，还原为标准 MP3 字节流。
 pub fn decode_emp_inplace(buf: &mut [u8]) {
     unsafe { doll_decode_emp_inplace(buf.as_mut_ptr(), buf.len()) };
 }
 
-#[allow(dead_code)]
+/// 单个子网格材质的贴图名与三角形索引列表。
 #[derive(Clone, Debug)]
 pub struct MaterialData {
-    pub flags: [u8; 2],
     pub tex_name: String,
     pub indices: Vec<u16>,
 }
 
+/// 3D 角色网格（`.dcz` / `.dco`）安全托管句柄，离开作用域自动释放 Zig 侧内存。
 pub struct CharacterHandle {
     ptr: *mut c_void,
     pub path: PathBuf,
@@ -95,11 +102,12 @@ pub struct CharacterHandle {
 }
 
 impl CharacterHandle {
+    /// 从磁盘读取并解析 3D 角色模型文件。
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("读取人偶文件失败: {e}"))?;
         let ptr = unsafe { doll_load_dcz(bytes.as_ptr(), bytes.len()) };
         if ptr.is_null() {
-            return Err(format!("Zig doll_core 解析人偶失败: {}", path.display()));
+            return Err(format!("内核解析人偶模型失败: {}", path.display()));
         }
         let vertex_count = unsafe { doll_dcz_vertex_count(ptr) } as usize;
         let mat_count = unsafe { doll_dcz_material_count(ptr) };
@@ -121,11 +129,7 @@ impl CharacterHandle {
                 let indices = unsafe {
                     std::slice::from_raw_parts(info.indices_ptr, info.index_count as usize).to_vec()
                 };
-                materials.push(MaterialData {
-                    flags: info.flags,
-                    tex_name,
-                    indices,
-                });
+                materials.push(MaterialData { tex_name, indices });
             }
         }
         Ok(Self {
@@ -136,6 +140,7 @@ impl CharacterHandle {
         })
     }
 
+    /// 调用 Zig SIMD 内核在指定帧时刻求值蒙皮顶点，并直接写入 `out`。
     pub fn evaluate_pose(
         &self,
         pool: Option<&MotionPoolHandle>,
@@ -166,42 +171,43 @@ impl Drop for CharacterHandle {
     }
 }
 
-#[allow(dead_code)]
+/// 骨骼动作库（`.dmp`）安全托管句柄。
 pub struct MotionPoolHandle {
     ptr: *mut c_void,
-    pub path: PathBuf,
-    pub pool_id: u32,
     pub clip_count: u32,
+    #[cfg(test)]
+    pub pool_id: u32,
 }
 
-#[allow(dead_code)]
 impl MotionPoolHandle {
+    /// 从磁盘读取并解析 `.dmp` 动作库。
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("读取动作库失败: {e}"))?;
         let ptr = unsafe { doll_load_dmp(bytes.as_ptr(), bytes.len()) };
         if ptr.is_null() {
-            return Err(format!("Zig doll_core 解析动作库失败: {}", path.display()));
+            return Err(format!("内核解析动作库失败: {}", path.display()));
         }
-        let pool_id = unsafe { doll_dmp_pool_id(ptr) };
         let clip_count = unsafe { doll_dmp_clip_count(ptr) };
+        #[cfg(test)]
+        let pool_id = unsafe { doll_dmp_pool_id(ptr) };
+        #[cfg(not(test))]
+        let _ = unsafe { doll_dmp_pool_id(ptr) };
         Ok(Self {
             ptr,
-            path: path.to_path_buf(),
-            pool_id,
             clip_count,
+            #[cfg(test)]
+            pool_id,
         })
     }
 
+    /// 获取指定动作片段的帧数。
     pub fn clip_frames(&self, clip_idx: u32) -> u32 {
         unsafe { doll_dmp_clip_frames(self.ptr, clip_idx) }
     }
 
+    /// 获取指定动作片段的逻辑条目编号 `entry_idx`。
     pub fn clip_entry_idx(&self, clip_idx: u32) -> u16 {
         unsafe { doll_dmp_clip_entry_idx(self.ptr, clip_idx) }
-    }
-
-    pub fn clip_beat_span(&self, clip_idx: u32) -> u8 {
-        unsafe { doll_dmp_clip_beat_span(self.ptr, clip_idx) }
     }
 }
 
@@ -214,10 +220,9 @@ impl Drop for MotionPoolHandle {
     }
 }
 
+/// 整曲舞蹈序列（`.dsq`）安全托管句柄。
 pub struct SequenceHandle {
     ptr: *mut c_void,
-    #[allow(dead_code)]
-    pub path: PathBuf,
     pub total_slots: u16,
     pub sound_file: String,
     pub refs: Vec<PoolRef>,
@@ -225,11 +230,12 @@ pub struct SequenceHandle {
 }
 
 impl SequenceHandle {
+    /// 从磁盘读取并解析 `.dsq` 整曲序列。
     pub fn load_file(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("读取序列失败: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("读取舞曲序列失败: {e}"))?;
         let ptr = unsafe { doll_load_dsq(bytes.as_ptr(), bytes.len()) };
         if ptr.is_null() {
-            return Err(format!("Zig doll_core 解析 .dsq 失败: {}", path.display()));
+            return Err(format!("内核解析 .dsq 失败: {}", path.display()));
         }
         let total_slots = unsafe { doll_dsq_total_slots(ptr) };
         let mut s_len: u32 = 0;
@@ -270,7 +276,6 @@ impl SequenceHandle {
 
         Ok(Self {
             ptr,
-            path: path.to_path_buf(),
             total_slots,
             sound_file,
             refs,
@@ -288,7 +293,8 @@ impl Drop for SequenceHandle {
     }
 }
 
-/// Resolve legacy texture path (handles `./`, Windows case-insensitivity, and `.txt` flipbook scripts like `RoFace.txt`).
+/// 解析模型材质贴图路径（自动处理 `./` 前缀、斜杠规范化、大小写无关匹配，
+/// 以及 `.txt` 表情翻页脚本如 `<map> <Rose_tex/RoFace.jpg> <0>`）。
 pub fn resolve_texture_path(dcz_path: &Path, raw_tex_name: &str) -> Option<PathBuf> {
     let base_dir = dcz_path.parent()?;
     let cleaned = raw_tex_name
@@ -302,7 +308,7 @@ pub fn resolve_texture_path(dcz_path: &Path, raw_tex_name: &str) -> Option<PathB
 
     let candidate = resolve_case_insensitive(base_dir, &cleaned)?;
 
-    // If material references an animated flipbook script (*.txt), extract the first `<map> <path>` entry.
+    // 若材质指向 `.txt` 贴图脚本，则提取首条 `<map>` 引用的真实图片路径
     if candidate
         .extension()
         .and_then(|e| e.to_str())
@@ -313,14 +319,13 @@ pub fn resolve_texture_path(dcz_path: &Path, raw_tex_name: &str) -> Option<PathB
             for line in text.lines() {
                 let l = line.trim();
                 if l.to_ascii_lowercase().starts_with("<map>") {
-                    // Format: <map> <Rose_tex/RoFace.jpg> <0>
                     let rest = &l[5..];
-                    if let (Some(s), Some(e)) = (rest.find('<'), rest.find('>')) {
-                        if e > s + 1 {
-                            let inner = rest[s + 1..e].trim().replace('\\', "/");
-                            if let Some(img) = resolve_case_insensitive(base_dir, &inner) {
-                                return Some(img);
-                            }
+                    if let (Some(s), Some(e)) = (rest.find('<'), rest.find('>'))
+                        && e > s + 1
+                    {
+                        let inner = rest[s + 1..e].trim().replace('\\', "/");
+                        if let Some(img) = resolve_case_insensitive(base_dir, &inner) {
+                            return Some(img);
                         }
                     }
                 }
@@ -332,6 +337,7 @@ pub fn resolve_texture_path(dcz_path: &Path, raw_tex_name: &str) -> Option<PathB
     Some(candidate)
 }
 
+/// 逐级目录大小写无关路径解析，兼容旧资产中的混合大小写贴图引用。
 fn resolve_case_insensitive(base: &Path, rel_slash: &str) -> Option<PathBuf> {
     let direct = base.join(rel_slash);
     if direct.exists() {
@@ -356,7 +362,7 @@ fn resolve_case_insensitive(base: &Path, rel_slash: &str) -> Option<PathBuf> {
         }
         cur = found?;
     }
-    if cur.exists() { Some(cur) } else { None }
+    cur.exists().then_some(cur)
 }
 
 #[cfg(test)]
@@ -370,31 +376,41 @@ mod tests {
             .parent()
             .unwrap()
             .join("importable_assets");
-        let boa = root.join("Characters").join("BoA_Black").join("BoA_Black.dcz");
-        let ch = CharacterHandle::load_file(&boa).expect("load BoA_Black.dcz");
+        let boa = root
+            .join("Characters")
+            .join("BoA_Black")
+            .join("BoA_Black.dcz");
+        if !boa.exists() {
+            // 仓库克隆后无可选本地资产包时优雅跳过集成测试
+            return;
+        }
+
+        let ch = CharacterHandle::load_file(&boa).expect("加载 BoA_Black.dcz 失败");
         assert_eq!(ch.vertex_count, 1149);
         assert_eq!(ch.materials.len(), 4);
 
-        // Verify texture resolution on 082.dcz (which uses RoFace.txt flipbook script!)
+        // 验证带 `.txt` 表情贴图脚本的模型（082.dcz）也能正确解析贴图
         let c082 = root.join("Characters").join("082").join("082.dcz");
-        let ch2 = CharacterHandle::load_file(&c082).expect("load 082.dcz");
-        let resolved_any = ch2
-            .materials
-            .iter()
-            .filter_map(|m| resolve_texture_path(&c082, &m.tex_name))
-            .count();
-        assert!(resolved_any >= 4, "Expected textures resolved for 082.dcz");
+        if c082.exists() {
+            let ch2 = CharacterHandle::load_file(&c082).expect("加载 082.dcz 失败");
+            let resolved_any = ch2
+                .materials
+                .iter()
+                .filter_map(|m| resolve_texture_path(&c082, &m.tex_name))
+                .count();
+            assert!(resolved_any >= 4, "082.dcz 应解析出至少 4 张贴图");
+        }
 
         let dmp = root.join("Motions").join("073.dmp");
-        let pool = MotionPoolHandle::load_file(&dmp).expect("load 073.dmp");
+        let pool = MotionPoolHandle::load_file(&dmp).expect("加载 073.dmp 失败");
         assert_eq!(pool.pool_id, 0x7764_981C);
         assert_eq!(pool.clip_frames(0), 993);
 
         let dsq = root.join("Sequences").join("aiya.dsq");
-        let seq = SequenceHandle::load_file(&dsq).expect("load aiya.dsq");
+        let seq = SequenceHandle::load_file(&dsq).expect("加载 aiya.dsq 失败");
         assert!(!seq.refs.is_empty());
 
-        // Benchmark 1000 SIMD skinning frames
+        // 基准验证：1000 帧 SIMD 骨骼蒙皮耗时
         let mut verts = vec![GpuVertex::zeroed(); ch.vertex_count];
         let t0 = Instant::now();
         for f in 0..1000 {
@@ -402,7 +418,7 @@ mod tests {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "Zig SIMD skinning 1000 frames ({} verts): {:.2} ms ({:.4} ms/frame)",
+            "Zig SIMD 蒙皮 1000 帧 ({} 顶点): {:.2} ms ({:.4} ms/帧)",
             ch.vertex_count,
             elapsed_ms,
             elapsed_ms / 1000.0
@@ -410,4 +426,3 @@ mod tests {
         assert!(verts[0].pos[0].is_finite());
     }
 }
-

@@ -1,9 +1,9 @@
-; DancerWallpaper v0.2.0 Inno Setup Installer Script
-#define MyAppName "舞韵壁纸与桌面人偶"
-#define MyAppEnName "DancerWallpaper"
+; Xiaoru Desktop Dynamic Tools Inno Setup 安装程序脚本
+#define MyAppName "Xiaoru Desktop Dynamic Tools"
+#define MyAppDirName "XiaoruDesktopDynamicTools"
 #define MyAppVersion "0.3.0"
-#define MyAppPublisher "DancerWallpaper Studio"
-#define MyAppExeName "dancer-wallpaper.exe"
+#define MyAppPublisher "Xiaoru"
+#define MyAppExeName "xiaoru-desktop-dynamic-tools.exe"
 
 [Setup]
 AppId={{8D6B4F3E-4C12-4F8B-9B7A-3E5D2A9C1020}
@@ -11,14 +11,14 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\Programs\{#MyAppEnName}
+DefaultDirName={localappdata}\Programs\{#MyAppDirName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\release_installer
-OutputBaseFilename=DancerWallpaper_Setup_v{#MyAppVersion}
+OutputBaseFilename=XiaoruDesktopDynamicTools_Setup_v{#MyAppVersion}
 SetupIconFile=app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -45,7 +45,7 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DancerWallpaper"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "XiaoruDesktopDynamicTools"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--show-panel"; Description: "立即运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
