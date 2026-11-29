@@ -1,0 +1,24 @@
+# Rust & Zig build artifacts
+project_dancer_wallpaper/target/
+project_dancer_wallpaper/zig/.zig-cache/
+project_dancer_wallpaper/zig/zig-out/
+*.pdb
+*.lib
+*.exp
+
+# Release packages (upload installers/zips to Releases instead of git history)
+release_installer/
+
+# Large importable legacy asset packs (characters, motions, audio)
+importable_assets/
+
+# Legacy reference app binaries & media (keep only reverse-engineering & design docs)
+reference_legacy_app/*
+!reference_legacy_app/*.md
+
+# OS / Editor / Temp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
