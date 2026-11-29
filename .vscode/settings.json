@@ -1,0 +1,7 @@
+{
+  "rust-analyzer.linkedProjects": [
+    "project_dancer_wallpaper/Cargo.toml"
+  ],
+  "rust-analyzer.cargo.buildScripts.enable": true,
+  "rust-analyzer.check.command": "clippy"
+}
