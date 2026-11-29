@@ -1,7 +1,8 @@
 //! Windows 系统托盘图标与右键快捷菜单控制器。
 //! 负责创建常驻托盘图标（左键单击/双击开关控制面板，右键弹出快捷菜单），
-//! 并将托盘事件异步转发至主事件循环。
+//! 支持中/英/日三语动态热切换，并将托盘事件异步转发至主事件循环。
 
+use crate::i18n::{UiLang, tr};
 use std::path::PathBuf;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -40,21 +41,35 @@ pub enum UserEvent {
     Quit,
 }
 
-/// 系统托盘生命周期与复选菜单状态同步器。
+/// 系统托盘生命周期、三语文案与复选菜单状态同步器。
 pub struct TrayController {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    item_open: MenuItem,
+    item_wp_next: MenuItem,
+    item_wp_prev: MenuItem,
     pub item_slideshow: CheckMenuItem,
+    item_wp_files: MenuItem,
+    item_wp_folder: MenuItem,
+    item_seq_next: MenuItem,
     pub item_muted: CheckMenuItem,
+    item_import_seq: MenuItem,
+    item_import_music: MenuItem,
+    item_char: MenuItem,
+    item_mot: MenuItem,
+    item_asset_dir: MenuItem,
     pub item_visible: CheckMenuItem,
     pub item_paused: CheckMenuItem,
     pub item_click_through: CheckMenuItem,
     pub item_topmost: CheckMenuItem,
+    item_quit: MenuItem,
 }
 
 impl TrayController {
-    /// 初始化系统托盘图标、构建中文右键菜单并注册点击/菜单事件回调。
+    /// 初始化系统托盘图标、构建本地化右键菜单并注册点击/菜单事件回调。
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         proxy: EventLoopProxy<UserEvent>,
+        lang: UiLang,
         slideshow: bool,
         muted: bool,
         visible: bool,
@@ -62,6 +77,7 @@ impl TrayController {
         click_through: bool,
         topmost: bool,
     ) -> Result<Self, String> {
+        let t = tr(lang);
         let menu = Menu::new();
 
         let id_open = MenuId::new("open_panel");
@@ -83,51 +99,44 @@ impl TrayController {
         let id_top = MenuId::new("toggle_top");
         let id_quit = MenuId::new("quit");
 
-        let item_open =
-            MenuItem::with_id(id_open.clone(), "打开控制面板 (单击/双击托盘)", true, None);
-        let item_wp_next = MenuItem::with_id(id_wp_next.clone(), "下一张壁纸", true, None);
-        let item_wp_prev = MenuItem::with_id(id_wp_prev.clone(), "上一张壁纸", true, None);
-        let item_slideshow =
-            CheckMenuItem::with_id(id_slideshow.clone(), "开启壁纸轮播", true, slideshow, None);
-        let item_wp_files = MenuItem::with_id(
-            id_wp_files.clone(),
-            "导入壁纸图片 (支持多选)...",
+        let item_open = MenuItem::with_id(id_open.clone(), t.tray_open_panel, true, None);
+        let item_wp_next = MenuItem::with_id(id_wp_next.clone(), t.tray_wp_next, true, None);
+        let item_wp_prev = MenuItem::with_id(id_wp_prev.clone(), t.tray_wp_prev, true, None);
+        let item_slideshow = CheckMenuItem::with_id(
+            id_slideshow.clone(),
+            t.tray_slideshow,
             true,
+            slideshow,
             None,
         );
-        let item_wp_folder = MenuItem::with_id(
-            id_wp_folder.clone(),
-            "添加壁纸文件夹 (海量图库)...",
-            true,
-            None,
-        );
+        let item_wp_files = MenuItem::with_id(id_wp_files.clone(), t.tray_wp_files, true, None);
+        let item_wp_folder = MenuItem::with_id(id_wp_folder.clone(), t.tray_wp_folder, true, None);
 
-        let item_seq_next = MenuItem::with_id(id_seq_next.clone(), "下一首舞曲 (.dsq)", true, None);
-        let item_muted = CheckMenuItem::with_id(id_mute.clone(), "静音", true, muted, None);
+        let item_seq_next = MenuItem::with_id(id_seq_next.clone(), t.tray_seq_next, true, None);
+        let item_muted = CheckMenuItem::with_id(id_mute.clone(), t.tray_muted, true, muted, None);
         let item_import_seq =
-            MenuItem::with_id(id_import_seq.clone(), "导入整曲舞蹈 (.dsq)...", true, None);
-        let item_import_music = MenuItem::with_id(
-            id_import_music.clone(),
-            "导入本地音乐 (.mp3/.wav)...",
-            true,
-            None,
-        );
+            MenuItem::with_id(id_import_seq.clone(), t.tray_import_seq, true, None);
+        let item_import_music =
+            MenuItem::with_id(id_import_music.clone(), t.tray_import_music, true, None);
 
-        let item_char =
-            MenuItem::with_id(id_char.clone(), "导入人偶/组合 (.dcz/.cfg)...", true, None);
-        let item_mot = MenuItem::with_id(id_mot.clone(), "导入单段动作 (.dmp)...", true, None);
-        let item_asset_dir =
-            MenuItem::with_id(id_asset_dir.clone(), "关联人偶/舞曲资产目录...", true, None);
+        let item_char = MenuItem::with_id(id_char.clone(), t.tray_import_char, true, None);
+        let item_mot = MenuItem::with_id(id_mot.clone(), t.tray_import_mot, true, None);
+        let item_asset_dir = MenuItem::with_id(id_asset_dir.clone(), t.tray_asset_dir, true, None);
 
         let item_visible =
-            CheckMenuItem::with_id(id_vis.clone(), "显示桌面人偶", true, visible, None);
+            CheckMenuItem::with_id(id_vis.clone(), t.tray_visible, true, visible, None);
         let item_paused =
-            CheckMenuItem::with_id(id_pause.clone(), "暂停舞蹈与音乐", true, paused, None);
-        let item_click_through =
-            CheckMenuItem::with_id(id_ct.clone(), "鼠标穿透人偶", true, click_through, None);
+            CheckMenuItem::with_id(id_pause.clone(), t.tray_paused, true, paused, None);
+        let item_click_through = CheckMenuItem::with_id(
+            id_ct.clone(),
+            t.tray_click_through,
+            true,
+            click_through,
+            None,
+        );
         let item_topmost =
-            CheckMenuItem::with_id(id_top.clone(), "人偶置顶显示", true, topmost, None);
-        let item_quit = MenuItem::with_id(id_quit.clone(), "退出", true, None);
+            CheckMenuItem::with_id(id_top.clone(), t.tray_topmost, true, topmost, None);
+        let item_quit = MenuItem::with_id(id_quit.clone(), t.tray_quit, true, None);
 
         menu.append_items(&[
             &item_open,
@@ -159,7 +168,7 @@ impl TrayController {
         let icon = build_tray_icon()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Xiaoru Desktop Dynamic Tools — 单击/双击打开面板，右键设置")
+            .with_tooltip(t.tray_tooltip)
             .with_icon(icon)
             .with_menu_on_left_click(false)
             .build()
@@ -227,14 +236,50 @@ impl TrayController {
         }));
 
         Ok(Self {
-            _tray: tray,
+            tray,
+            item_open,
+            item_wp_next,
+            item_wp_prev,
             item_slideshow,
+            item_wp_files,
+            item_wp_folder,
+            item_seq_next,
             item_muted,
+            item_import_seq,
+            item_import_music,
+            item_char,
+            item_mot,
+            item_asset_dir,
             item_visible,
             item_paused,
             item_click_through,
             item_topmost,
+            item_quit,
         })
+    }
+
+    /// 切换界面语言时实时刷新全部托盘右键菜单与悬浮提示文案。
+    pub fn set_language(&self, lang: UiLang) {
+        let t = tr(lang);
+        let _ = self.tray.set_tooltip(Some(t.tray_tooltip));
+        self.item_open.set_text(t.tray_open_panel);
+        self.item_wp_next.set_text(t.tray_wp_next);
+        self.item_wp_prev.set_text(t.tray_wp_prev);
+        self.item_slideshow.set_text(t.tray_slideshow);
+        self.item_wp_files.set_text(t.tray_wp_files);
+        self.item_wp_folder.set_text(t.tray_wp_folder);
+        self.item_seq_next.set_text(t.tray_seq_next);
+        self.item_muted.set_text(t.tray_muted);
+        self.item_import_seq.set_text(t.tray_import_seq);
+        self.item_import_music.set_text(t.tray_import_music);
+        self.item_char.set_text(t.tray_import_char);
+        self.item_mot.set_text(t.tray_import_mot);
+        self.item_asset_dir.set_text(t.tray_asset_dir);
+        self.item_visible.set_text(t.tray_visible);
+        self.item_paused.set_text(t.tray_paused);
+        self.item_click_through.set_text(t.tray_click_through);
+        self.item_topmost.set_text(t.tray_topmost);
+        self.item_quit.set_text(t.tray_quit);
     }
 
     /// 将当前应用开关状态同步回右键菜单复选框。

@@ -48,6 +48,7 @@ pub struct PanelActions {
     pub remove_asset_folder: Option<usize>,
     pub refresh_asset_catalog: bool,
     pub dancer_monitor_changed: bool,
+    pub lang_changed: bool,
     pub theme_changed: bool,
     pub style_changed: bool,
     pub scale_changed: bool,
@@ -85,7 +86,34 @@ pub struct TrayPanel {
     char_filter: String,
     motion_filter: String,
     seq_filter: String,
-    pub status_toast: Option<String>,
+    /// `(提示文本, 是否为错误样式)`
+    pub status_toast: Option<(String, bool)>,
+}
+
+/// 后台线程预读的中日文系统字体字节，消除首次构建控制面板时的同步 IO 卡顿与首帧方块闪烁。
+#[derive(Default)]
+pub struct PreloadedFonts {
+    pub zh: Option<Vec<u8>>,
+    pub ja: Option<Vec<u8>>,
+}
+
+/// 启动后台线程并行预读微软雅黑与 Yu Gothic 字体文件（约 33 MB），与 GPU/资产初始化重叠执行。
+pub fn preload_cjk_fonts_async() -> std::thread::JoinHandle<PreloadedFonts> {
+    std::thread::spawn(|| {
+        let zh_candidates = [
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ];
+        let ja_candidates = [
+            r"C:\Windows\Fonts\YuGothM.ttc",
+            r"C:\Windows\Fonts\meiryo.ttc",
+            r"C:\Windows\Fonts\msgothic.ttc",
+        ];
+        let zh = zh_candidates.iter().find_map(|p| std::fs::read(p).ok());
+        let ja = ja_candidates.iter().find_map(|p| std::fs::read(p).ok());
+        PreloadedFonts { zh, ja }
+    })
 }
 
 const INTERVAL_PRESETS: &[(u64, &str)] = &[
@@ -98,7 +126,12 @@ const INTERVAL_PRESETS: &[(u64, &str)] = &[
 ];
 
 impl TrayPanel {
-    pub fn new(gpu: &GpuContext, window: Arc<Window>, theme: UiTheme) -> Result<Self, String> {
+    pub fn new(
+        gpu: &GpuContext,
+        window: Arc<Window>,
+        theme: UiTheme,
+        preloaded_fonts: PreloadedFonts,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let surface = gpu
             .instance
@@ -126,7 +159,7 @@ impl TrayPanel {
         surface.configure(&gpu.device, &config);
 
         let egui_ctx = egui::Context::default();
-        configure_cjk_fonts(&egui_ctx);
+        configure_cjk_fonts(&egui_ctx, preloaded_fonts);
         apply_egui_theme(&egui_ctx, theme);
 
         let egui_state = egui_winit::State::new(
@@ -228,17 +261,22 @@ impl TrayPanel {
                         .color(pal.muted),
                     );
 
-                    // 顶部常驻状态提示条（不随滚动隐藏）
-                    if let Some(msg) = &toast {
+                    // 顶部常驻状态提示条（不随滚动隐藏，支持正常/错误双语义配色）
+                    if let Some((msg, is_err)) = &toast {
                         ui.add_space(4.0);
+                        let (bg, border, fg) = if *is_err {
+                            (pal.err_toast_bg, pal.err_toast_border, pal.err_toast_fg)
+                        } else {
+                            (pal.toast_bg, pal.toast_border, pal.toast_fg)
+                        };
                         egui::Frame::new()
-                            .fill(pal.toast_bg)
-                            .stroke(egui::Stroke::new(1.0, pal.toast_border))
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, border))
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(egui::RichText::new(msg).size(11.0).color(pal.toast_fg));
+                                ui.label(egui::RichText::new(msg).size(11.0).color(fg));
                             });
                     }
 
@@ -399,10 +437,10 @@ fn render_wallpaper_tab(
                     .add(
                         egui::Button::new(
                             egui::RichText::new(t.wp_add_folder)
-                                .color(egui::Color32::WHITE)
+                                .color(pal.primary_btn_fg)
                                 .size(11.5),
                         )
-                        .fill(egui::Color32::from_rgb(0, 120, 212))
+                        .fill(pal.primary_btn_bg)
                         .corner_radius(6.0),
                     )
                     .clicked()
@@ -804,7 +842,9 @@ fn render_dancer_tab(
                 .selected_text(cur_mot)
                 .width(155.0)
                 .show_ui(ui, |ui| {
-                    ui.add(egui::TextEdit::singleline(motion_filter).hint_text(t.search_song_hint));
+                    ui.add(
+                        egui::TextEdit::singleline(motion_filter).hint_text(t.search_motion_hint),
+                    );
                     let flt = motion_filter.to_ascii_lowercase();
                     for entry in &catalog.motions {
                         if !flt.is_empty() && !entry.name.to_ascii_lowercase().contains(&flt) {
@@ -894,6 +934,7 @@ fn render_settings_tab(
                 let sel = cfg.ui_lang == lang;
                 if ui.selectable_label(sel, lang.label()).clicked() && !sel {
                     cfg.ui_lang = lang;
+                    actions.lang_changed = true;
                     actions.config_dirty = true;
                 }
             }
@@ -1015,9 +1056,14 @@ struct Palette {
     accent_blue: egui::Color32,
     accent_green: egui::Color32,
     accent_warm: egui::Color32,
+    primary_btn_bg: egui::Color32,
+    primary_btn_fg: egui::Color32,
     toast_bg: egui::Color32,
     toast_border: egui::Color32,
     toast_fg: egui::Color32,
+    err_toast_bg: egui::Color32,
+    err_toast_border: egui::Color32,
+    err_toast_fg: egui::Color32,
 }
 
 impl Palette {
@@ -1033,9 +1079,14 @@ impl Palette {
                 accent_blue: egui::Color32::from_rgb(112, 206, 255),
                 accent_green: egui::Color32::from_rgb(130, 224, 190),
                 accent_warm: egui::Color32::from_rgb(255, 192, 125),
+                primary_btn_bg: egui::Color32::from_rgb(0, 120, 212),
+                primary_btn_fg: egui::Color32::WHITE,
                 toast_bg: egui::Color32::from_rgb(26, 46, 40),
                 toast_border: egui::Color32::from_rgb(56, 118, 92),
                 toast_fg: egui::Color32::from_rgb(150, 236, 188),
+                err_toast_bg: egui::Color32::from_rgb(58, 28, 32),
+                err_toast_border: egui::Color32::from_rgb(165, 68, 76),
+                err_toast_fg: egui::Color32::from_rgb(255, 176, 180),
             },
             UiTheme::Light => Self {
                 bg: egui::Color32::from_rgb(245, 247, 250),
@@ -1047,9 +1098,14 @@ impl Palette {
                 accent_blue: egui::Color32::from_rgb(0, 108, 195),
                 accent_green: egui::Color32::from_rgb(18, 135, 92),
                 accent_warm: egui::Color32::from_rgb(192, 102, 18),
+                primary_btn_bg: egui::Color32::from_rgb(0, 120, 212),
+                primary_btn_fg: egui::Color32::WHITE,
                 toast_bg: egui::Color32::from_rgb(232, 246, 239),
                 toast_border: egui::Color32::from_rgb(122, 194, 158),
                 toast_fg: egui::Color32::from_rgb(22, 102, 66),
+                err_toast_bg: egui::Color32::from_rgb(253, 236, 238),
+                err_toast_border: egui::Color32::from_rgb(218, 124, 132),
+                err_toast_fg: egui::Color32::from_rgb(164, 32, 44),
             },
         }
     }
@@ -1065,6 +1121,7 @@ fn card_frame(pal: &Palette) -> egui::Frame {
 
 /// 应用深色/浅色主题至 egui 控件视觉系统。
 fn apply_egui_theme(ctx: &egui::Context, theme: UiTheme) {
+    let pal = Palette::for_theme(theme);
     let mut visuals = match theme {
         UiTheme::Dark => egui::Visuals::dark(),
         UiTheme::Light => egui::Visuals::light(),
@@ -1073,57 +1130,41 @@ fn apply_egui_theme(ctx: &egui::Context, theme: UiTheme) {
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(0, 120, 212);
+    visuals.selection.bg_fill = pal.primary_btn_bg;
     ctx.set_visuals(visuals);
 }
 
-/// 加载 Windows 中文字体（微软雅黑）与日文回退字体（Yu Gothic / Meiryo），确保中英日三语零乱码。
-fn configure_cjk_fonts(ctx: &egui::Context) {
+/// 将后台预读的 Windows 中日文字体注入 egui 字体表，确保中英日三语零乱码且首帧无方块闪烁。
+fn configure_cjk_fonts(ctx: &egui::Context, preloaded: PreloadedFonts) {
     let mut fonts = egui::FontDefinitions::default();
-    let zh_candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-    ];
-    for path in zh_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "cjk_zh".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk_zh".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("cjk_zh".to_owned());
-            break;
-        }
+    if let Some(bytes) = preloaded.zh {
+        fonts.font_data.insert(
+            "cjk_zh".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "cjk_zh".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("cjk_zh".to_owned());
     }
 
-    let ja_candidates = [
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\meiryo.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-    ];
-    for path in ja_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "cjk_ja".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            let fam = fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default();
-            let idx = 1.min(fam.len());
-            fam.insert(idx, "cjk_ja".to_owned());
-            break;
-        }
+    if let Some(bytes) = preloaded.ja {
+        fonts.font_data.insert(
+            "cjk_ja".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        let fam = fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+        let idx = 1.min(fam.len());
+        fam.insert(idx, "cjk_ja".to_owned());
     }
 
     ctx.set_fonts(fonts);

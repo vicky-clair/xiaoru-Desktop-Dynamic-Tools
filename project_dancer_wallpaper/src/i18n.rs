@@ -97,6 +97,7 @@ pub struct Tr {
     pub search_char_hint: &'static str,
     pub import_char: &'static str,
     pub motion_label: &'static str,
+    pub search_motion_hint: &'static str,
     pub follow_dsq: &'static str,
     pub import_motion: &'static str,
     pub dancer_monitor: &'static str,
@@ -116,6 +117,49 @@ pub struct Tr {
     pub assets_empty_hint: &'static str,
     pub footer_hint: &'static str,
     pub quit: &'static str,
+
+    // 系统托盘与右键菜单
+    pub tray_tooltip: &'static str,
+    pub tray_open_panel: &'static str,
+    pub tray_wp_next: &'static str,
+    pub tray_wp_prev: &'static str,
+    pub tray_slideshow: &'static str,
+    pub tray_wp_files: &'static str,
+    pub tray_wp_folder: &'static str,
+    pub tray_seq_next: &'static str,
+    pub tray_muted: &'static str,
+    pub tray_import_seq: &'static str,
+    pub tray_import_music: &'static str,
+    pub tray_import_char: &'static str,
+    pub tray_import_mot: &'static str,
+    pub tray_asset_dir: &'static str,
+    pub tray_visible: &'static str,
+    pub tray_paused: &'static str,
+    pub tray_click_through: &'static str,
+    pub tray_topmost: &'static str,
+    pub tray_quit: &'static str,
+
+    // 原生文件对话框
+    pub dlg_wp_files_title: &'static str,
+    pub dlg_wp_files_filter: &'static str,
+    pub dlg_wp_folder_title: &'static str,
+    pub dlg_char_title: &'static str,
+    pub dlg_char_filter: &'static str,
+    pub dlg_mot_title: &'static str,
+    pub dlg_mot_filter: &'static str,
+    pub dlg_seq_title: &'static str,
+    pub dlg_seq_filter: &'static str,
+    pub dlg_music_title: &'static str,
+    pub dlg_music_filter: &'static str,
+    pub dlg_asset_dir_title: &'static str,
+
+    // 静态提示条文案
+    pub toast_wp_empty: &'static str,
+    pub toast_wp_scanning: &'static str,
+    pub toast_wp_rescanning: &'static str,
+    pub toast_no_dsq: &'static str,
+    pub toast_music_stopped: &'static str,
+    pub toast_no_audio_tag: &'static str,
 }
 
 pub fn tr(lang: UiLang) -> &'static Tr {
@@ -123,6 +167,124 @@ pub fn tr(lang: UiLang) -> &'static Tr {
         UiLang::Zh => &TR_ZH,
         UiLang::En => &TR_EN,
         UiLang::Ja => &TR_JA,
+    }
+}
+
+// ==================== 参数化 Toast 格式化辅助函数 ====================
+
+pub fn fmt_save_failed(lang: UiLang, err: &str) -> String {
+    match lang {
+        UiLang::Zh => format!("配置保存失败：{err}"),
+        UiLang::En => format!("Failed to save config: {err}"),
+        UiLang::Ja => format!("設定の保存に失敗しました: {err}"),
+    }
+}
+
+pub fn fmt_loaded_group(lang: UiLang, name: &str, actors: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("已加载组合：{name}（{actors} 人同屏）"),
+        UiLang::En => format!("Loaded group: {name} ({actors} dancers)"),
+        UiLang::Ja => format!("グループ読込完了: {name} ({actors}人)"),
+    }
+}
+
+pub fn fmt_loaded_group_filtered(lang: UiLang, name: &str, skipped: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("已加载组合：{name}（主角模型，已过滤 {skipped} 个背景道具）"),
+        UiLang::En => format!("Loaded group: {name} (filtered {skipped} props)"),
+        UiLang::Ja => format!("グループ読込完了: {name} (背景小物 {skipped} 件を除外)"),
+    }
+}
+
+pub fn fmt_loaded_prop(lang: UiLang, name: &str, verts: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("已加载模型：{name}（仅 {verts} 顶点，可能为道具）"),
+        UiLang::En => format!("Loaded model: {name} ({verts} verts, possibly a prop)"),
+        UiLang::Ja => format!("モデル読込完了: {name} ({verts}頂点・小物の可能性)"),
+    }
+}
+
+pub fn fmt_loaded_char(lang: UiLang, name: &str) -> String {
+    match lang {
+        UiLang::Zh => format!("已加载人偶：{name}"),
+        UiLang::En => format!("Loaded model: {name}"),
+        UiLang::Ja => format!("モデル読込完了: {name}"),
+    }
+}
+
+pub fn fmt_loaded_motion(lang: UiLang, name: &str, clips: u32) -> String {
+    match lang {
+        UiLang::Zh => format!("已切换单段动作：{name} ({clips} 段)"),
+        UiLang::En => format!("Switched motion: {name} ({clips} clips)"),
+        UiLang::Ja => format!("モーション切替: {name} ({clips}件)"),
+    }
+}
+
+pub fn fmt_audio_err_tag(lang: UiLang, err: &str) -> String {
+    match lang {
+        UiLang::Zh => format!("（配乐失败: {err}）"),
+        UiLang::En => format!(" (Audio error: {err})"),
+        UiLang::Ja => format!(" (音声エラー: {err})"),
+    }
+}
+
+pub fn fmt_now_playing(lang: UiLang, name: &str, suffix: &str) -> String {
+    match lang {
+        UiLang::Zh => format!("正在播放：{name} {suffix}"),
+        UiLang::En => format!("Now playing: {name} {suffix}"),
+        UiLang::Ja => format!("再生中: {name} {suffix}"),
+    }
+}
+
+pub fn fmt_local_music(lang: UiLang, name: &str, total: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("本地音乐：{name}（同目录共 {total} 首连播）"),
+        UiLang::En => format!("Local audio: {name} ({total} tracks in folder)"),
+        UiLang::Ja => format!("ローカル音楽: {name} (フォルダ内 {total} 曲連続再生)"),
+    }
+}
+
+pub fn fmt_wp_multi_applied(lang: UiLang, count: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("已为 {count} 块屏幕分别应用不同壁纸"),
+        UiLang::En => format!("Applied distinct wallpapers to {count} displays"),
+        UiLang::Ja => format!("{count} 台の画面に個別の壁紙を適用しました"),
+    }
+}
+
+pub fn fmt_wp_applied(lang: UiLang, name: &str) -> String {
+    match lang {
+        UiLang::Zh => format!("已应用壁纸：{name}"),
+        UiLang::En => format!("Wallpaper applied: {name}"),
+        UiLang::Ja => format!("壁紙を適用: {name}"),
+    }
+}
+
+pub fn fmt_wp_ready(lang: UiLang, total: usize) -> String {
+    match lang {
+        UiLang::Zh => format!("壁纸图库已就绪：共 {total} 张"),
+        UiLang::En => format!("Wallpaper library ready: {total} images"),
+        UiLang::Ja => format!("壁紙ライブラリ準備完了: 計 {total} 枚"),
+    }
+}
+
+pub fn fmt_catalog_indexed(
+    lang: UiLang,
+    chars: usize,
+    seqs: usize,
+    motions: usize,
+    sounds: usize,
+) -> String {
+    match lang {
+        UiLang::Zh => {
+            format!("已索引：{chars} 人偶/组合 · {seqs} 舞曲 · {motions} 动作 · {sounds} 音频")
+        }
+        UiLang::En => {
+            format!("Indexed: {chars} models · {seqs} songs · {motions} motions · {sounds} audio")
+        }
+        UiLang::Ja => {
+            format!("読込済: {chars} モデル · {seqs} 楽曲 · {motions} 動作 · {sounds} 音声")
+        }
     }
 }
 
@@ -185,6 +347,7 @@ static TR_ZH: Tr = Tr {
     search_char_hint: "筛选人偶或 [组合]...",
     import_char: "导入 .dcz/.cfg",
     motion_label: "单动",
+    search_motion_hint: "搜索单段动作...",
     follow_dsq: "跟随舞曲编排",
     import_motion: "导入 .dmp",
     dancer_monitor: "所在屏幕",
@@ -203,6 +366,46 @@ static TR_ZH: Tr = Tr {
     assets_empty_hint: "尚未关联资产目录，请在「人偶与音乐」页点击「关联资产目录」",
     footer_hint: "左键拖动人偶 · 滚轮缩放 · 双击托盘打开",
     quit: "退出",
+
+    tray_tooltip: "Xiaoru Desktop Dynamic Tools — 单击/双击打开面板，右键设置",
+    tray_open_panel: "打开控制面板 (单击/双击托盘)",
+    tray_wp_next: "下一张壁纸",
+    tray_wp_prev: "上一张壁纸",
+    tray_slideshow: "开启壁纸轮播",
+    tray_wp_files: "导入壁纸图片 (支持多选)...",
+    tray_wp_folder: "添加壁纸文件夹 (海量图库)...",
+    tray_seq_next: "下一首舞曲 (.dsq)",
+    tray_muted: "静音",
+    tray_import_seq: "导入整曲舞蹈 (.dsq)...",
+    tray_import_music: "导入本地音乐 (.mp3/.wav)...",
+    tray_import_char: "导入人偶/组合 (.dcz/.cfg)...",
+    tray_import_mot: "导入单段动作 (.dmp)...",
+    tray_asset_dir: "关联人偶/舞曲资产目录...",
+    tray_visible: "显示桌面人偶",
+    tray_paused: "暂停舞蹈与音乐",
+    tray_click_through: "鼠标穿透人偶",
+    tray_topmost: "人偶置顶显示",
+    tray_quit: "退出",
+
+    dlg_wp_files_title: "导入壁纸图片 (JPG/PNG/WebP/GIF/HEIC)",
+    dlg_wp_files_filter: "图片文件",
+    dlg_wp_folder_title: "选择壁纸文件夹",
+    dlg_char_title: "导入 3D 人偶或组合配置 (.dcz / .dco / .cfg)",
+    dlg_char_filter: "3D 角色与组合",
+    dlg_mot_title: "导入单段骨骼动作库 (.dmp)",
+    dlg_mot_filter: "骨骼动作库",
+    dlg_seq_title: "导入整曲舞蹈序列 (.dsq)",
+    dlg_seq_filter: "整曲编舞序列",
+    dlg_music_title: "导入本地音乐 (.mp3 / .wav / .flac / .ogg / .emp)",
+    dlg_music_filter: "音频文件",
+    dlg_asset_dir_title: "选择人偶与舞曲资产目录",
+
+    toast_wp_empty: "壁纸图库为空，请先添加壁纸目录",
+    toast_wp_scanning: "正在后台扫描壁纸目录...",
+    toast_wp_rescanning: "正在重新扫描壁纸图库...",
+    toast_no_dsq: "未找到 .dsq 舞曲，请先关联资产目录",
+    toast_music_stopped: "已停止音乐播放",
+    toast_no_audio_tag: "（无配乐）",
 };
 
 static TR_EN: Tr = Tr {
@@ -264,6 +467,7 @@ static TR_EN: Tr = Tr {
     search_char_hint: "Filter model or [组合]...",
     import_char: "Import .dcz/.cfg",
     motion_label: "Motion",
+    search_motion_hint: "Search motions...",
     follow_dsq: "Follow .dsq song",
     import_motion: "Import .dmp",
     dancer_monitor: "Display",
@@ -282,6 +486,46 @@ static TR_EN: Tr = Tr {
     assets_empty_hint: "No asset folder linked yet. Click 'Link Assets' in Dancer tab.",
     footer_hint: "Drag dancer · Scroll to resize · Click tray to toggle",
     quit: "Quit",
+
+    tray_tooltip: "Xiaoru Desktop Dynamic Tools — Click to open panel, right-click for menu",
+    tray_open_panel: "Open Control Panel (Click Tray)",
+    tray_wp_next: "Next Wallpaper",
+    tray_wp_prev: "Previous Wallpaper",
+    tray_slideshow: "Enable Wallpaper Slideshow",
+    tray_wp_files: "Import Wallpaper Images...",
+    tray_wp_folder: "Add Wallpaper Folder...",
+    tray_seq_next: "Next Song (.dsq)",
+    tray_muted: "Mute Audio",
+    tray_import_seq: "Import Dance Sequence (.dsq)...",
+    tray_import_music: "Import Local Music (.mp3/.wav)...",
+    tray_import_char: "Import Model / Group (.dcz/.cfg)...",
+    tray_import_mot: "Import Motion Pool (.dmp)...",
+    tray_asset_dir: "Link Assets Folder...",
+    tray_visible: "Show Desktop Dancer",
+    tray_paused: "Pause Dance & Music",
+    tray_click_through: "Click-Through Dancer",
+    tray_topmost: "Always on Top",
+    tray_quit: "Quit",
+
+    dlg_wp_files_title: "Import Wallpaper Images (JPG/PNG/WebP/GIF/HEIC)",
+    dlg_wp_files_filter: "Image Files",
+    dlg_wp_folder_title: "Select Wallpaper Folder",
+    dlg_char_title: "Import 3D Model or Group (.dcz / .dco / .cfg)",
+    dlg_char_filter: "3D Models & Groups",
+    dlg_mot_title: "Import Motion Pool (.dmp)",
+    dlg_mot_filter: "Motion Pool",
+    dlg_seq_title: "Import Dance Sequence (.dsq)",
+    dlg_seq_filter: "Dance Sequence",
+    dlg_music_title: "Import Local Music (.mp3 / .wav / .flac / .ogg / .emp)",
+    dlg_music_filter: "Audio Files",
+    dlg_asset_dir_title: "Select Assets Folder",
+
+    toast_wp_empty: "Wallpaper library is empty. Add a folder first.",
+    toast_wp_scanning: "Scanning wallpaper folder in background...",
+    toast_wp_rescanning: "Rescanning wallpaper library...",
+    toast_no_dsq: "No .dsq songs found. Link an assets folder first.",
+    toast_music_stopped: "Music playback stopped",
+    toast_no_audio_tag: " (No audio)",
 };
 
 static TR_JA: Tr = Tr {
@@ -343,6 +587,7 @@ static TR_JA: Tr = Tr {
     search_char_hint: "モデル・グループ検索...",
     import_char: ".dcz/.cfg 読込",
     motion_label: "動作",
+    search_motion_hint: "モーションを検索...",
     follow_dsq: "楽曲に同期",
     import_motion: ".dmp 読込",
     dancer_monitor: "表示画面",
@@ -361,4 +606,44 @@ static TR_JA: Tr = Tr {
     assets_empty_hint: "素材フォルダ未登録です。「ダンサーと音楽」から指定してください。",
     footer_hint: "左ドラッグ移動 · ホイール拡縮 · トレイで開閉",
     quit: "終了",
+
+    tray_tooltip: "Xiaoru Desktop Dynamic Tools — クリックでパネル開閉、右クリックでメニュー",
+    tray_open_panel: "コントロールパネルを開く",
+    tray_wp_next: "次の壁紙",
+    tray_wp_prev: "前の壁紙",
+    tray_slideshow: "壁紙スライドショー",
+    tray_wp_files: "壁紙画像をインポート...",
+    tray_wp_folder: "壁紙フォルダを追加...",
+    tray_seq_next: "次の楽曲 (.dsq)",
+    tray_muted: "ミュート",
+    tray_import_seq: "楽曲シーケンス読込 (.dsq)...",
+    tray_import_music: "ローカル音楽読込 (.mp3/.wav)...",
+    tray_import_char: "モデル / グループ読込 (.dcz/.cfg)...",
+    tray_import_mot: "モーション読込 (.dmp)...",
+    tray_asset_dir: "素材フォルダを関連付け...",
+    tray_visible: "デスクトップダンサーを表示",
+    tray_paused: "ダンスと音楽を一時停止",
+    tray_click_through: "クリック透過",
+    tray_topmost: "最前面に表示",
+    tray_quit: "終了",
+
+    dlg_wp_files_title: "壁紙画像をインポート (JPG/PNG/WebP/GIF/HEIC)",
+    dlg_wp_files_filter: "画像ファイル",
+    dlg_wp_folder_title: "壁紙フォルダを選択",
+    dlg_char_title: "3D モデル・グループ読込 (.dcz / .dco / .cfg)",
+    dlg_char_filter: "3D モデル・グループ",
+    dlg_mot_title: "モーションプール読込 (.dmp)",
+    dlg_mot_filter: "モーションファイル",
+    dlg_seq_title: "楽曲シーケンス読込 (.dsq)",
+    dlg_seq_filter: "楽曲シーケンス",
+    dlg_music_title: "ローカル音楽読込 (.mp3 / .wav / .flac / .ogg / .emp)",
+    dlg_music_filter: "音声ファイル",
+    dlg_asset_dir_title: "素材フォルダを選択",
+
+    toast_wp_empty: "壁紙ライブラリが空です。フォルダを追加してください。",
+    toast_wp_scanning: "壁紙フォルダをバックグラウンドでスキャン中...",
+    toast_wp_rescanning: "壁紙ライブラリを再スキャン中...",
+    toast_no_dsq: ".dsq 楽曲が見つかりません。素材フォルダを登録してください。",
+    toast_music_stopped: "音楽の再生を停止しました",
+    toast_no_audio_tag: " (音声なし)",
 };

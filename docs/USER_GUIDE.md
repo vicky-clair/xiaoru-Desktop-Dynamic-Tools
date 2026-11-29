@@ -7,11 +7,11 @@
 ## 1. 安装与首次启动
 
 ### 1.1 安装版 vs 便携版
-- **安装版（`XiaoruDesktopDynamicTools_Setup_v0.3.0.exe`）**：
+- **安装版（`XiaoruDesktopDynamicTools_Setup_v0.4.2.exe`）**：
   - 默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\XiaoruDesktopDynamicTools`，无需管理员权限；
   - 支持在向导中一键勾选「桌面快捷方式」与「开机静默自启（缩入系统托盘）」；
   - 可在 Windows「设置 → 应用」中干净卸载。
-- **便携版（`XiaoruDesktopDynamicTools_Portable_v0.3.0.zip`）**：
+- **便携版（`XiaoruDesktopDynamicTools_Portable_v0.4.2.zip`）**：
   - 解压即用，不写入开机启动项；
   - 若将资产文件夹（命名为 `importable_assets` 或 `assets`）放在与 `xiaoru-desktop-dynamic-tools.exe` 同级目录，启动时自动扫描加载。
 

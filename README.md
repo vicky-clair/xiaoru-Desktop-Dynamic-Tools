@@ -5,7 +5,7 @@
 
 ---
 
-## ✨ 核心特性（v0.4.0）
+## ✨ 核心特性（v0.4.2）
 
 - **🖼️ 多显示器海量壁纸轮播（官方 `IDesktopWallpaper` COM 接口）**
   - 支持多显示器 4 种模式：**全部同步 / 每屏独立不同壁纸 / 跨屏拼接 / 仅主屏**，并支持 5 种缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`）。
@@ -45,13 +45,13 @@
 ## 🚀 快速开始
 
 ### 方式一：使用安装程序（推荐）
-1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.3.0.exe`。
+1. 从本仓库 **Releases** 页面下载 `XiaoruDesktopDynamicTools_Setup_v0.4.2.exe`。
 2. 双击运行中文安装向导（安装至当前用户目录 `%LOCALAPPDATA%\Programs\XiaoruDesktopDynamicTools`，无需管理员权限）。
 3. 可按需勾选「创建桌面快捷方式」与「Windows 开机自动启动（静默缩入系统托盘）」。
 4. 安装完成后自动运行并展开迷你控制面板。
 
 ### 方式二：绿色便携版
-1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.3.0.zip` 并解压到任意目录。
+1. 下载 `XiaoruDesktopDynamicTools_Portable_v0.4.2.zip` 并解压到任意目录。
 2. 双击 `xiaoru-desktop-dynamic-tools.exe` 即可运行（如需首次启动直接展开面板，可加参数 `--show-panel`）。
 
 ---
@@ -150,7 +150,10 @@ iscc installer\XiaoruDesktopDynamicTools.iss
 ```text
 .
 ├── README.md                                  # 项目总览与快速使用指南
+├── CHANGELOG.md                               # 版本变更日志
+├── LICENSE                                    # MIT 开源许可证
 ├── .gitignore                                 # Git 忽略规则（自动排除编译缓存与大素材）
+├── .github/workflows/ci.yml                   # Windows CI（Zig + Clippy + Rust 测试）
 ├── docs/                                      # 项目详细技术与使用文档
 │   ├── ARCHITECTURE.md                        # 系统架构、渲染管线与低占用设计详解
 │   ├── ASSET_FORMAT_SPEC.md                   # .dcz / .dco / .dmp / .dsq / .emp 格式规范
@@ -163,16 +166,18 @@ iscc installer\XiaoruDesktopDynamicTools.iss
     ├── build.rs                               # 自动编译并静态链接 Zig doll_core
     ├── src/
     │   ├── main.rs                            # 主程序入口、事件循环与状态协调
-    │   ├── panel.rs                           # Bing 风格迷你托盘控制面板 (egui + wgpu)
-    │   ├── tray.rs                            # 系统托盘图标与右键菜单控制器
-    │   ├── renderer.rs                        # DirectX 12 离屏 3D 人偶渲染器
+    │   ├── panel.rs                           # 精简三标签页托盘控制面板 (egui + wgpu)
+    │   ├── tray.rs                            # 系统托盘图标与三语右键菜单控制器
+    │   ├── i18n.rs                            # 中/英/日三语文案与深浅主题定义
+    │   ├── formation.rs                       # .cfg 角色组合与多人编队解析器
+    │   ├── renderer.rs                        # DirectX 12 离屏多角色 3D 渲染器
     │   ├── shader.wgsl                        # 三点棚拍光照与预乘 Alpha 着色器
-    │   ├── dcomp.rs                           # Win32 LayeredPresenter 透明合成与系统工具
+    │   ├── dcomp.rs                           # Win32 LayeredPresenter 透明合成与单实例保护
     │   ├── ffi.rs                             # Rust <-> Zig 安全 FFI 句柄与贴图解析
     │   ├── audio.rs                           # WASAPI 音频播放器与 MPEG 帧时长扫描器
     │   ├── choreo.rs                          # .dsq 整曲节拍编舞同步引擎
-    │   ├── state.rs                           # JSON 持久化配置与资产目录扫描索引
-    │   └── wallpaper.rs                       # 系统壁纸应用与海量图库无重复轮播队列
+    │   ├── state.rs                           # 原子 JSON 持久化配置与资产目录扫描索引
+    │   └── wallpaper.rs                       # IDesktopWallpaper 多屏壁纸与 WIC 解码轮播队列
     ├── zig/
     │   ├── build.zig                          # Zig 静态库构建配置
     │   └── src/

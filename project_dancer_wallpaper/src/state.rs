@@ -154,34 +154,44 @@ impl AppConfig {
         (cfg, true)
     }
 
-    /// 将当前配置以格式化 JSON 写入磁盘。
-    pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::config_path(), json);
+    /// 将当前配置以格式化 JSON **原子写入**磁盘（先写 `.tmp` 再 rename，避免断电或崩溃损坏配置）。
+    pub fn save(&self) -> Result<(), String> {
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &json).map_err(|e| format!("写入临时配置失败: {e}"))?;
+        std::fs::rename(&tmp, &path).or_else(|_| {
+            // 极端情况下跨卷或杀软短暂占用时回退直接写盘，并清理临时文件
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &json).map_err(|e| format!("写入配置文件失败: {e}"))
+        })
     }
 
     /// 记录最近应用的壁纸路径并去重保留最新 8 条。
-    pub fn push_wallpaper_history(&mut self, path: PathBuf) {
+    pub fn push_wallpaper_history(&mut self, path: PathBuf) -> Result<(), String> {
         self.current_wallpaper = Some(path.clone());
         self.wallpaper_history.retain(|p| p != &path);
         self.wallpaper_history.insert(0, path);
         self.wallpaper_history.truncate(8);
-        self.save();
+        self.save()
     }
 
     /// 添加壁纸扫描目录（忽略重复项）。
-    pub fn add_wallpaper_folder(&mut self, folder: PathBuf) -> bool {
+    pub fn add_wallpaper_folder(&mut self, folder: PathBuf) -> Result<bool, String> {
         if push_unique_path(&mut self.wallpaper_folders, folder) {
-            self.save();
-            true
+            self.save()?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
     /// 批量添加单张壁纸文件（自动去重）。
-    pub fn add_wallpaper_files(&mut self, files: Vec<PathBuf>) -> usize {
+    pub fn add_wallpaper_files(&mut self, files: Vec<PathBuf>) -> Result<usize, String> {
         let mut existing: HashSet<String> = self
             .wallpaper_files
             .iter()
@@ -196,18 +206,18 @@ impl AppConfig {
             }
         }
         if added > 0 {
-            self.save();
+            self.save()?;
         }
-        added
+        Ok(added)
     }
 
     /// 添加资产扫描目录（忽略重复项）。
-    pub fn add_asset_folder(&mut self, folder: PathBuf) -> bool {
+    pub fn add_asset_folder(&mut self, folder: PathBuf) -> Result<bool, String> {
         if push_unique_path(&mut self.asset_folders, folder) {
-            self.save();
-            true
+            self.save()?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 }

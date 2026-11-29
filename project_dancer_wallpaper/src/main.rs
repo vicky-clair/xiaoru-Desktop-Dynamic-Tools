@@ -29,8 +29,8 @@ use crate::dcomp::{
 };
 use crate::ffi::MotionPoolHandle;
 use crate::formation::CharacterGroup;
-use crate::i18n::UiTheme;
-use crate::panel::{PanelTelemetry, TrayPanel};
+use crate::i18n::{UiTheme, tr};
+use crate::panel::{PanelTelemetry, PreloadedFonts, TrayPanel, preload_cjk_fonts_async};
 use crate::renderer::{DancerRenderer, GpuContext};
 use crate::state::{AppConfig, AssetCatalog, is_likely_prop_dcz, scan_sibling_audio_files};
 use crate::tray::{TrayController, UserEvent};
@@ -76,6 +76,7 @@ struct App {
 
     panel: Option<TrayPanel>,
     panel_visible: bool,
+    font_preload: Option<std::thread::JoinHandle<PreloadedFonts>>,
 
     playlist: WallpaperPlaylist,
     current_monitor_wallpapers: Vec<PathBuf>,
@@ -95,6 +96,8 @@ struct App {
 
 impl App {
     fn new(proxy: EventLoopProxy<UserEvent>, force_show_panel: bool) -> Self {
+        // 立刻在后台线程并行预读中日文字体，与资产目录扫描及 GPU 初始化重叠执行
+        let font_preload = Some(preload_cjk_fonts_async());
         let (mut cfg, is_first_run) = AppConfig::load();
         let catalog = AssetCatalog::scan(&cfg.asset_folders);
         let monitors = enumerate_monitors();
@@ -126,8 +129,10 @@ impl App {
             cfg.selected_sequence = Some(def_seq);
             healed = true;
         }
-        if is_first_run || healed {
-            cfg.save();
+        if (is_first_run || healed)
+            && let Err(e) = cfg.save()
+        {
+            eprintln!("初始配置保存警告: {e}");
         }
 
         let show_panel = force_show_panel || is_first_run;
@@ -157,6 +162,7 @@ impl App {
             seq_clock_secs: 0.0,
             panel: None,
             panel_visible: show_panel,
+            font_preload,
             playlist: WallpaperPlaylist::new(),
             current_monitor_wallpapers: Vec::new(),
             scanning_wallpapers: false,
@@ -223,6 +229,7 @@ impl App {
 
     /// 加载单人模型（`.dcz`/`.dco`）或多人/多层组合（`.cfg`），并自适应调整窗口宽度。
     fn load_character_path(&mut self, path: PathBuf) {
+        let lang = self.cfg.ui_lang;
         match CharacterGroup::load(&path) {
             Ok(group) => {
                 if let (Some(gpu), Some(ren)) = (&self.gpu, &mut self.dancer_renderer) {
@@ -232,7 +239,7 @@ impl App {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("人偶")
+                    .unwrap_or("Model")
                     .to_string();
                 let actors = group.actors.len();
                 let verts = group.total_vertices();
@@ -244,32 +251,33 @@ impl App {
                     self.sync_dancer_window_style();
                 }
                 self.apply_dancer_scale();
-                self.cfg.save();
+                self.save_config();
                 self.render_dancer_now();
 
                 let note = if actors > 1 {
-                    format!("已加载组合：{name}（{actors} 人同屏）")
+                    i18n::fmt_loaded_group(lang, &name, actors)
                 } else if skipped > 0 {
-                    format!("已加载组合：{name}（主角模型，已过滤 {skipped} 个背景道具）")
+                    i18n::fmt_loaded_group_filtered(lang, &name, skipped)
                 } else if verts < 100 {
-                    format!("已加载模型：{name}（仅 {verts} 顶点，可能为道具）")
+                    i18n::fmt_loaded_prop(lang, &name, verts)
                 } else {
-                    format!("已加载人偶：{name}")
+                    i18n::fmt_loaded_char(lang, &name)
                 };
                 self.set_toast(note);
             }
-            Err(e) => self.set_toast(e),
+            Err(e) => self.set_error_toast(e),
         }
     }
 
     fn load_motion_path(&mut self, path: PathBuf) {
+        let lang = self.cfg.ui_lang;
         match MotionPoolHandle::load_file(&path) {
             Ok(pool) => {
                 self.catalog.register_single_motion(&path);
                 let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("动画")
+                    .unwrap_or("Motion")
                     .to_string();
                 let clips = pool.clip_count;
                 self.sequence = None;
@@ -278,33 +286,35 @@ impl App {
                 self.cfg.selected_clip_idx = 0;
                 self.cfg.dancer_paused = false;
                 self.frame_f = 0.0;
-                self.cfg.save();
+                self.save_config();
                 self.sync_audio_state();
                 self.render_dancer_now();
-                self.set_toast(format!("已切换单段动作：{name} ({clips} 段)"));
+                self.set_toast(i18n::fmt_loaded_motion(lang, &name, clips));
             }
-            Err(e) => self.set_toast(e),
+            Err(e) => self.set_error_toast(e),
         }
     }
 
     fn load_sequence_path(&mut self, path: PathBuf, auto_play_audio: bool) {
+        let lang = self.cfg.ui_lang;
+        let t = tr(lang);
         match LoadedSequence::load(&path, &self.catalog) {
             Ok(loaded) => {
                 self.catalog.register_single_sequence(&path);
                 let seq_name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("舞曲")
+                    .unwrap_or("Song")
                     .to_string();
                 let sound_msg = if auto_play_audio {
                     if let Some(sp) = &loaded.matched_sound {
                         match self.audio.play_file(sp) {
-                            Ok(_) => format!("（{}）", loaded.seq.sound_file),
-                            Err(e) => format!("（配乐失败: {e}）"),
+                            Ok(_) => format!("({})", loaded.seq.sound_file),
+                            Err(e) => i18n::fmt_audio_err_tag(lang, &e),
                         }
                     } else {
                         self.audio.stop();
-                        "（无配乐）".to_string()
+                        t.toast_no_audio_tag.to_string()
                     }
                 } else {
                     String::new()
@@ -320,17 +330,18 @@ impl App {
                     self.cfg.dancer_visible = true;
                     self.sync_dancer_window_style();
                 }
-                self.cfg.save();
+                self.save_config();
                 self.sync_audio_state();
                 self.render_dancer_now();
-                self.set_toast(format!("正在播放：{seq_name} {sound_msg}"));
+                self.set_toast(i18n::fmt_now_playing(lang, &seq_name, &sound_msg));
             }
-            Err(e) => self.set_toast(e),
+            Err(e) => self.set_error_toast(e),
         }
     }
 
     /// 播放本地音乐并自动扫描同目录全部音频作为连续播放队列。
     fn load_custom_music_path(&mut self, path: PathBuf) {
+        let lang = self.cfg.ui_lang;
         match self.audio.play_file(&path) {
             Ok(_) => {
                 self.custom_music_playlist = scan_sibling_audio_files(&path);
@@ -338,16 +349,16 @@ impl App {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("音乐")
+                    .unwrap_or("Audio")
                     .to_string();
                 self.cfg.custom_music_path = Some(path);
                 self.cfg.dancer_paused = false;
                 self.cfg.music_muted = false;
-                self.cfg.save();
+                self.save_config();
                 self.sync_audio_state();
-                self.set_toast(format!("本地音乐：{name}（同目录共 {total} 首连播）"));
+                self.set_toast(i18n::fmt_local_music(lang, &name, total));
             }
-            Err(e) => self.set_toast(e),
+            Err(e) => self.set_error_toast(e),
         }
     }
 
@@ -381,29 +392,33 @@ impl App {
         ) {
             self.load_sequence_path(next_p, true);
         } else {
-            self.set_toast("未找到 .dsq 舞曲，请先关联资产目录".to_string());
+            self.set_toast(tr(self.cfg.ui_lang).toast_no_dsq.to_string());
         }
     }
 
     fn apply_wallpapers_batch(&mut self, paths: Vec<PathBuf>) {
         let cache = AppConfig::data_dir().join("wallpapers");
         let mode = self.cfg.wallpaper_monitor_mode;
+        let lang = self.cfg.ui_lang;
         match apply_os_wallpapers(&paths, self.cfg.wallpaper_fit, mode, &cache) {
             Ok(applied) => {
                 self.current_monitor_wallpapers = paths.clone();
-                self.cfg.push_wallpaper_history(applied.clone());
+                if let Err(e) = self.cfg.push_wallpaper_history(applied.clone()) {
+                    self.set_error_toast(i18n::fmt_save_failed(lang, &e));
+                    return;
+                }
                 let msg = if mode == MonitorWallpaperMode::PerMonitor && paths.len() > 1 {
-                    format!("已为 {} 块屏幕分别应用不同壁纸", paths.len())
+                    i18n::fmt_wp_multi_applied(lang, paths.len())
                 } else {
                     let name = applied
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("Wallpaper");
-                    format!("已应用壁纸：{name}")
+                    i18n::fmt_wp_applied(lang, name)
                 };
                 self.set_toast(msg);
             }
-            Err(e) => self.set_toast(e),
+            Err(e) => self.set_error_toast(e),
         }
     }
 
@@ -424,7 +439,7 @@ impl App {
             self.apply_wallpapers_batch(batch);
             self.reset_slideshow_timer();
         } else {
-            self.set_toast("壁纸图库为空，请先添加壁纸目录".to_string());
+            self.set_toast(tr(self.cfg.ui_lang).toast_wp_empty.to_string());
         }
     }
 
@@ -437,7 +452,7 @@ impl App {
             self.apply_wallpapers_batch(batch);
             self.reset_slideshow_timer();
         } else {
-            self.set_toast("壁纸图库为空，请先添加壁纸目录".to_string());
+            self.set_toast(tr(self.cfg.ui_lang).toast_wp_empty.to_string());
         }
     }
 
@@ -452,9 +467,25 @@ impl App {
         }
     }
 
+    fn save_config(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            let msg = i18n::fmt_save_failed(self.cfg.ui_lang, &e);
+            self.set_error_toast(msg);
+        }
+    }
+
     fn set_toast(&mut self, msg: String) {
         if let Some(p) = &mut self.panel {
-            p.status_toast = Some(msg);
+            p.status_toast = Some((msg, false));
+            if self.panel_visible {
+                p.window.request_redraw();
+            }
+        }
+    }
+
+    fn set_error_toast(&mut self, msg: String) {
+        if let Some(p) = &mut self.panel {
+            p.status_toast = Some((msg, true));
             if self.panel_visible {
                 p.window.request_redraw();
             }
@@ -506,8 +537,8 @@ impl App {
             );
             win.set_outer_position(PhysicalPosition::new(cx, cy));
             self.cfg.dancer_pos = Some((cx, cy));
-            self.cfg.save();
             win.request_redraw();
+            self.save_config();
         }
         self.sync_dancer_window_style();
     }
@@ -570,11 +601,14 @@ impl App {
     }
 
     fn pick_and_import_wallpaper_files(&mut self) {
-        self.spawn_file_dialog(|proxy| {
+        let t = tr(self.cfg.ui_lang);
+        let title = t.dlg_wp_files_title;
+        let filter = t.dlg_wp_files_filter;
+        self.spawn_file_dialog(move |proxy| {
             let ev = match rfd::FileDialog::new()
-                .set_title("导入壁纸图片 (JPG/PNG/WebP/GIF/HEIC)")
+                .set_title(title)
                 .add_filter(
-                    "图片文件",
+                    filter,
                     &[
                         "jpg", "jpeg", "png", "bmp", "webp", "gif", "tif", "tiff", "heic", "heif",
                         "avif",
@@ -590,11 +624,9 @@ impl App {
     }
 
     fn pick_and_import_wallpaper_folder(&mut self) {
-        self.spawn_file_dialog(|proxy| {
-            let ev = match rfd::FileDialog::new()
-                .set_title("选择壁纸文件夹")
-                .pick_folder()
-            {
+        let title = tr(self.cfg.ui_lang).dlg_wp_folder_title;
+        self.spawn_file_dialog(move |proxy| {
+            let ev = match rfd::FileDialog::new().set_title(title).pick_folder() {
                 Some(folder) => UserEvent::DialogPickedWallpaperFolder(folder),
                 None => UserEvent::DialogCancelled,
             };
@@ -603,6 +635,9 @@ impl App {
     }
 
     fn pick_and_import_character(&mut self) {
+        let t = tr(self.cfg.ui_lang);
+        let title = t.dlg_char_title;
+        let filter = t.dlg_char_filter;
         let start_dir = self
             .catalog
             .preferred_root(&self.cfg.asset_folders)
@@ -612,8 +647,8 @@ impl App {
             });
         self.spawn_file_dialog(move |proxy| {
             let mut dlg = rfd::FileDialog::new()
-                .set_title("导入 3D 人偶或组合配置 (.dcz / .dco / .cfg)")
-                .add_filter("3D 角色与组合", &["dcz", "dco", "cfg"]);
+                .set_title(title)
+                .add_filter(filter, &["dcz", "dco", "cfg"]);
             if let Some(dir) = start_dir {
                 dlg = dlg.set_directory(dir);
             }
@@ -626,6 +661,9 @@ impl App {
     }
 
     fn pick_and_import_motion(&mut self) {
+        let t = tr(self.cfg.ui_lang);
+        let title = t.dlg_mot_title;
+        let filter = t.dlg_mot_filter;
         let start_dir = self
             .catalog
             .preferred_root(&self.cfg.asset_folders)
@@ -635,8 +673,8 @@ impl App {
             });
         self.spawn_file_dialog(move |proxy| {
             let mut dlg = rfd::FileDialog::new()
-                .set_title("导入单段骨骼动作库 (.dmp)")
-                .add_filter("骨骼动作库", &["dmp"]);
+                .set_title(title)
+                .add_filter(filter, &["dmp"]);
             if let Some(dir) = start_dir {
                 dlg = dlg.set_directory(dir);
             }
@@ -649,6 +687,9 @@ impl App {
     }
 
     fn pick_and_import_sequence(&mut self) {
+        let t = tr(self.cfg.ui_lang);
+        let title = t.dlg_seq_title;
+        let filter = t.dlg_seq_filter;
         let start_dir = self
             .catalog
             .preferred_root(&self.cfg.asset_folders)
@@ -658,8 +699,8 @@ impl App {
             });
         self.spawn_file_dialog(move |proxy| {
             let mut dlg = rfd::FileDialog::new()
-                .set_title("导入整曲舞蹈序列 (.dsq)")
-                .add_filter("整曲编舞序列", &["dsq"]);
+                .set_title(title)
+                .add_filter(filter, &["dsq"]);
             if let Some(dir) = start_dir {
                 dlg = dlg.set_directory(dir);
             }
@@ -672,6 +713,9 @@ impl App {
     }
 
     fn pick_and_import_custom_music(&mut self) {
+        let t = tr(self.cfg.ui_lang);
+        let title = t.dlg_music_title;
+        let filter = t.dlg_music_filter;
         let start_dir = self
             .catalog
             .preferred_root(&self.cfg.asset_folders)
@@ -681,8 +725,8 @@ impl App {
             });
         self.spawn_file_dialog(move |proxy| {
             let mut dlg = rfd::FileDialog::new()
-                .set_title("导入本地音乐 (.mp3 / .wav / .flac / .ogg / .emp)")
-                .add_filter("音频文件", &["mp3", "wav", "flac", "ogg", "m4a", "emp"]);
+                .set_title(title)
+                .add_filter(filter, &["mp3", "wav", "flac", "ogg", "m4a", "emp"]);
             if let Some(dir) = start_dir {
                 dlg = dlg.set_directory(dir);
             }
@@ -695,10 +739,10 @@ impl App {
     }
 
     fn pick_and_import_asset_folder(&mut self) {
+        let title = tr(self.cfg.ui_lang).dlg_asset_dir_title;
         let start_dir = self.catalog.preferred_root(&self.cfg.asset_folders);
         self.spawn_file_dialog(move |proxy| {
-            let mut dlg =
-                rfd::FileDialog::new().set_title("选择人偶与舞曲资产目录 (importable_assets)");
+            let mut dlg = rfd::FileDialog::new().set_title(title);
             if let Some(dir) = start_dir {
                 dlg = dlg.set_directory(dir);
             }
@@ -711,16 +755,19 @@ impl App {
     }
 
     fn reload_asset_catalog(&mut self, new_folder: Option<PathBuf>) {
-        if let Some(folder) = new_folder {
-            self.cfg.add_asset_folder(folder);
+        let lang = self.cfg.ui_lang;
+        if let Some(folder) = new_folder
+            && let Err(e) = self.cfg.add_asset_folder(folder)
+        {
+            self.set_error_toast(i18n::fmt_save_failed(lang, &e));
         }
         self.catalog = AssetCatalog::scan(&self.cfg.asset_folders);
-        let msg = format!(
-            "已索引：{} 人偶/组合 · {} 舞曲 · {} 动作 · {} 音频",
+        let msg = i18n::fmt_catalog_indexed(
+            lang,
             self.catalog.characters.len(),
             self.catalog.sequences.len(),
             self.catalog.motions.len(),
-            self.catalog.sounds.len()
+            self.catalog.sounds.len(),
         );
 
         let need_char = self
@@ -862,11 +909,17 @@ impl ApplicationHandler<UserEvent> for App {
         let (px, py) = compute_tray_panel_pos(psz.width as i32, psz.height as i32);
         panel_win.set_outer_position(PhysicalPosition::new(px, py));
 
-        let panel =
-            TrayPanel::new(&gpu, panel_win, self.cfg.ui_theme).expect("初始化托盘控制面板失败");
+        let preloaded_fonts = self
+            .font_preload
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let panel = TrayPanel::new(&gpu, panel_win, self.cfg.ui_theme, preloaded_fonts)
+            .expect("初始化托盘控制面板失败");
 
         let tray = match TrayController::new(
             self.proxy.clone(),
+            self.cfg.ui_lang,
             self.cfg.slideshow_enabled,
             self.cfg.music_muted,
             self.cfg.dancer_visible,
@@ -911,7 +964,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::WallpaperPrev => self.step_wallpaper_prev(),
             UserEvent::ToggleSlideshow => {
                 self.cfg.slideshow_enabled = !self.cfg.slideshow_enabled;
-                self.cfg.save();
+                self.save_config();
                 self.reset_slideshow_timer();
             }
             UserEvent::WallpaperLibraryScanned(entries) => {
@@ -928,7 +981,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else {
                     self.reset_slideshow_timer();
                 }
-                self.set_toast(format!("壁纸图库已就绪：共 {total} 张"));
+                self.set_toast(i18n::fmt_wp_ready(self.cfg.ui_lang, total));
             }
             UserEvent::ImportCharacter => self.pick_and_import_character(),
             UserEvent::ImportMotion => self.pick_and_import_motion(),
@@ -937,38 +990,40 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::SequenceNext => self.step_music_or_sequence(false),
             UserEvent::ToggleMute => {
                 self.cfg.music_muted = !self.cfg.music_muted;
-                self.cfg.save();
+                self.save_config();
                 self.sync_audio_state();
             }
             UserEvent::ImportAssetFolder => self.pick_and_import_asset_folder(),
             UserEvent::ToggleVisible => {
                 self.cfg.dancer_visible = !self.cfg.dancer_visible;
-                self.cfg.save();
+                self.save_config();
                 self.sync_dancer_window_style();
             }
             UserEvent::TogglePause => {
                 self.cfg.dancer_paused = !self.cfg.dancer_paused;
-                self.cfg.save();
+                self.save_config();
                 self.sync_dancer_window_style();
             }
             UserEvent::ToggleClickThrough => {
                 self.cfg.click_through = !self.cfg.click_through;
-                self.cfg.save();
+                self.save_config();
                 self.sync_dancer_window_style();
             }
             UserEvent::ToggleTopMost => {
                 self.cfg.always_on_top = !self.cfg.always_on_top;
-                self.cfg.save();
+                self.save_config();
                 self.sync_dancer_window_style();
             }
             UserEvent::DialogPickedWallpaperFiles(paths) => {
                 self.finish_file_dialog();
                 if let Some(first) = paths.first().cloned() {
                     let count = paths.len();
-                    self.cfg.add_wallpaper_files(paths);
+                    if let Err(e) = self.cfg.add_wallpaper_files(paths) {
+                        self.set_error_toast(i18n::fmt_save_failed(self.cfg.ui_lang, &e));
+                    }
                     if count > 1 && !self.cfg.slideshow_enabled {
                         self.cfg.slideshow_enabled = true;
-                        self.cfg.save();
+                        self.save_config();
                     }
                     self.apply_wallpapers_batch(vec![first]);
                     self.trigger_wallpaper_scan();
@@ -976,12 +1031,14 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::DialogPickedWallpaperFolder(folder) => {
                 self.finish_file_dialog();
-                self.cfg.add_wallpaper_folder(folder);
+                if let Err(e) = self.cfg.add_wallpaper_folder(folder) {
+                    self.set_error_toast(i18n::fmt_save_failed(self.cfg.ui_lang, &e));
+                }
                 if !self.cfg.slideshow_enabled {
                     self.cfg.slideshow_enabled = true;
-                    self.cfg.save();
+                    self.save_config();
                 }
-                self.set_toast("正在后台扫描壁纸目录...".to_string());
+                self.set_toast(tr(self.cfg.ui_lang).toast_wp_scanning.to_string());
                 self.trigger_wallpaper_scan();
             }
             UserEvent::DialogPickedCharacter(path) => {
@@ -1009,7 +1066,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Quit => {
                 self.audio.stop();
-                self.cfg.save();
+                let _ = self.cfg.save();
                 event_loop.exit();
             }
         }
@@ -1034,7 +1091,7 @@ impl ApplicationHandler<UserEvent> for App {
             match event {
                 WindowEvent::CloseRequested => {
                     self.cfg.dancer_visible = false;
-                    self.cfg.save();
+                    self.save_config();
                     self.sync_dancer_window_style();
                 }
                 WindowEvent::Resized(PhysicalSize { width, height }) => {
@@ -1044,7 +1101,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 WindowEvent::Moved(pos) => {
                     self.cfg.dancer_pos = Some((pos.x, pos.y));
-                    self.cfg.save();
+                    self.save_config();
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -1070,7 +1127,7 @@ impl ApplicationHandler<UserEvent> for App {
                         MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
                     };
                     self.cfg.dancer_scale = (self.cfg.dancer_scale + dy * 0.08).clamp(0.5, 2.0);
-                    self.cfg.save();
+                    self.save_config();
                     self.apply_dancer_scale();
                 }
                 WindowEvent::RedrawRequested => {
@@ -1149,11 +1206,11 @@ impl ApplicationHandler<UserEvent> for App {
                         && idx < self.cfg.wallpaper_folders.len()
                     {
                         self.cfg.wallpaper_folders.remove(idx);
-                        self.cfg.save();
+                        self.save_config();
                         self.trigger_wallpaper_scan();
                     }
                     if actions.refresh_wallpaper_library {
-                        self.set_toast("正在重新扫描壁纸图库...".to_string());
+                        self.set_toast(tr(self.cfg.ui_lang).toast_wp_rescanning.to_string());
                         self.trigger_wallpaper_scan();
                     }
                     if actions.wp_prev {
@@ -1206,8 +1263,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.audio.stop();
                         self.cfg.custom_music_path = None;
                         self.custom_music_playlist.clear();
-                        self.cfg.save();
-                        self.set_toast("已停止音乐播放".to_string());
+                        self.save_config();
+                        self.set_toast(tr(self.cfg.ui_lang).toast_music_stopped.to_string());
                     }
                     if actions.audio_changed {
                         self.sync_audio_state();
@@ -1231,7 +1288,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && idx < self.cfg.asset_folders.len()
                     {
                         self.cfg.asset_folders.remove(idx);
-                        self.cfg.save();
+                        self.save_config();
                         self.reload_asset_catalog(None);
                     }
                     if actions.refresh_asset_catalog {
@@ -1239,6 +1296,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     if actions.dancer_monitor_changed {
                         self.move_dancer_to_monitor(false);
+                    }
+                    if actions.lang_changed
+                        && let Some(tray) = &self.tray
+                    {
+                        tray.set_language(self.cfg.ui_lang);
                     }
                     if actions.theme_changed
                         && let Some(p) = &self.panel
@@ -1256,11 +1318,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.move_dancer_to_monitor(true);
                     }
                     if actions.config_dirty {
-                        self.cfg.save();
+                        self.save_config();
                     }
                     if actions.quit_app {
                         self.audio.stop();
-                        self.cfg.save();
+                        let _ = self.cfg.save();
                         event_loop.exit();
                     }
                 }

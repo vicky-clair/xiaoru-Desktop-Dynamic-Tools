@@ -1,6 +1,6 @@
 # Xiaoru Desktop Dynamic Tools — 系统架构与技术设计文档
 
-> 本文档准确描述 **Xiaoru Desktop Dynamic Tools（v0.3.0）** 的实际代码架构、跨语言 FFI 边界、Windows 10/11 透明桌面合成管线、音画节拍同步机制与低资源占用设计，便于开发者维护、二次开发及性能调优。
+> 本文档准确描述 **Xiaoru Desktop Dynamic Tools（v0.4.2）** 的实际代码架构、跨语言 FFI 边界、Windows 10/11 透明桌面合成管线、音画节拍同步机制与低资源占用设计，便于开发者维护、二次开发及性能调优。
 
 ---
 
@@ -63,10 +63,12 @@ flowchart TD
 | `ffi.rs` | `CharacterHandle`, `MotionPoolHandle`, `SequenceHandle`, `resolve_texture_path` | 封装 Zig C ABI 原始指针为 `Drop` 自动释放的安全句柄；提供跨大小写贴图解析与 `.txt` 表情贴图脚本 `<map>` 解析。 |
 | `audio.rs` | `AudioPlayer`, `estimate_mp3_duration_secs` | 延迟打开 WASAPI 音频设备；支持 `.mp3/.wav/.flac/.ogg/.m4a/.emp`；内置 MPEG 帧头遍历器精确计算无 Xing 头 MP3 的总时长。 |
 | `choreo.rs` | `LoadedSequence`, `resolve_sequence_sound` | 解析 `.dsq` 并按 `pool_id_map` 仅加载当前曲目引用到的 `.dmp` 池；根据 `(audio_pos / audio_dur) * total_slots` 映射到当前动作段落与浮点帧号。 |
-| `wallpaper.rs` | `WallpaperPlaylist`, `WallpaperFit`, `scan_wallpaper_sources`, `apply_os_wallpaper` | 递归建立壁纸路径索引，Xorshift64 + Fisher-Yates 无重复洗牌轮播；写入注册表适配样式并调用 `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` 即时切换。 |
-| `state.rs` | `AppConfig`, `AssetCatalog` | 读写 `%APPDATA%\Xiaoru\XiaoruDesktopDynamicTools\config\config.json`；递归扫描资产目录，9 字节快速提取全部 `.dmp` 的 `pool_id` 构建速查表。 |
-| `tray.rs` | `TrayController`, `UserEvent` | 程序化生成 32×32 抗锯齿托盘图标，维护右键菜单复选状态同步，将点击与菜单指令安全转发至 `EventLoopProxy`。 |
-| `panel.rs` | `TrayPanel`, `PanelActions`, `PanelTelemetry` | 渲染 Bing Wallpaper 风格 3 卡片深色控制面板；自动加载微软雅黑中文字体，壁纸预览缩略图解码后立即释放原图并裁剪内存。 |
+| `wallpaper.rs` | `WallpaperPlaylist`, `WallpaperFit`, `MonitorWallpaperMode`, `apply_os_wallpapers` | 递归建立壁纸路径索引，Xorshift64 + Fisher-Yates 无重复洗牌轮播；通过微软官方 `IDesktopWallpaper` COM 接口实现多显示器同步/每屏独立/跨屏/仅主屏切换，并借助 Windows 原生 WIC 解码 HEIC/HEIF/AVIF（全程零注册表写入）。 |
+| `state.rs` | `AppConfig`, `AssetCatalog` | 通过临时文件 + 原子重命名读写 `%APPDATA%\Xiaoru\XiaoruDesktopDynamicTools\config\config.json`；递归扫描资产目录，自动过滤 `< 4 KB` 海报道具面片，9 字节快速提取全部 `.dmp` 的 `pool_id` 构建速查表。 |
+| `formation.rs` | `CharacterGroup`, `ActorSlot`, `cfg_has_valid_dancer` | 解析 `.cfg` 角色组合配置文件，自动剔除平面道具并支持最多 8 人同屏编队站位与视口宽幅自适应。 |
+| `i18n.rs` | `UiLang`, `UiTheme`, `Tr`, `tr` | 零堆分配的简体中文 / English / 日本語三语文案表与深/浅主题定义，覆盖面板、托盘菜单、原生对话框与运行时提示条。 |
+| `tray.rs` | `TrayController`, `UserEvent` | 程序化生成 32×32 抗锯齿托盘图标，支持三语右键菜单实时热更新与复选状态同步，将点击与菜单指令安全转发至 `EventLoopProxy`。 |
+| `panel.rs` | `TrayPanel`, `PanelActions`, `PanelTelemetry`, `preload_cjk_fonts_async` | 渲染精简三标签页控制面板（深/浅双主题、中/英/日三语）；启动时后台并行预读 `msyh.ttc` 与 `YuGothM.ttc`，移除壁纸大图预览解码大幅降低内存占用。 |
 
 ### 2.2 Zig 高性能静态库模块（`project_dancer_wallpaper/zig/src/`）
 
