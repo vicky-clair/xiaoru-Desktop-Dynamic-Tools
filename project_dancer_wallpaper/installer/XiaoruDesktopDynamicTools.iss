@@ -1,7 +1,7 @@
 ; Xiaoru Desktop Dynamic Tools Inno Setup 安装程序脚本
 #define MyAppName "Xiaoru Desktop Dynamic Tools"
 #define MyAppDirName "XiaoruDesktopDynamicTools"
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.5.1"
 #define MyAppPublisher "Xiaoru"
 #define MyAppExeName "xiaoru-desktop-dynamic-tools.exe"
 

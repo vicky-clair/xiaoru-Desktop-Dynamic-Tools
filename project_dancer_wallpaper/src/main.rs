@@ -452,10 +452,12 @@ impl App {
             .filter(|(_, p)| is_video_wallpaper(p))
             .collect();
 
-        match self
-            .video_wallpaper
-            .apply_slots(&video_assigns, self.fullscreen_auto_paused)
-        {
+        match self.video_wallpaper.apply_slots(
+            &video_assigns,
+            mode,
+            self.cfg.wallpaper_fit,
+            self.fullscreen_auto_paused,
+        ) {
             Ok(()) => {
                 self.current_monitor_wallpapers = paths.clone();
                 let first = paths[0].clone();
@@ -1289,7 +1291,18 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     if actions.wallpaper_fit_changed {
                         let need = self.desired_wallpaper_batch_len();
-                        if need > 1 && self.current_monitor_wallpapers.len() < need {
+                        let pure_video_same_mode = self.video_wallpaper.is_active()
+                            && self.video_wallpaper.active_mode()
+                                == Some(self.cfg.wallpaper_monitor_mode)
+                            && !self.current_monitor_wallpapers.is_empty()
+                            && self
+                                .current_monitor_wallpapers
+                                .iter()
+                                .all(|p| is_video_wallpaper(p));
+                        if pure_video_same_mode {
+                            // 仅切换「填充/适应/拉伸/居中/跨区」时，直接实时刷新视频裁剪矩形，零黑屏重启
+                            self.video_wallpaper.set_fit(self.cfg.wallpaper_fit);
+                        } else if need > 1 && self.current_monitor_wallpapers.len() < need {
                             // 刚切到「每屏独立」时立即按活跃屏幕数抓取不同壁纸，避免多屏显示同一张图
                             if !self.playlist.is_empty() {
                                 let batch = self
@@ -1405,6 +1418,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+
+        // 若动态视频壁纸刚刚完成元数据解码，立刻应用当前缩放适配模式（填充/适应/拉伸/居中/跨区）
+        if self.video_wallpaper.is_active() {
+            self.video_wallpaper.sync_layout_if_needed();
+        }
 
         // 1 Hz 低频巡检：内存统计、全屏节能检测、壁纸定时轮播、音乐连续播放切歌
         if now.duration_since(self.last_telemetry_at) >= Duration::from_secs(1) {

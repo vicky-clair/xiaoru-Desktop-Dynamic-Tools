@@ -1,6 +1,6 @@
 # Xiaoru Desktop Dynamic Tools — 系统架构与技术设计文档
 
-> 本文档准确描述 **Xiaoru Desktop Dynamic Tools（v0.5.0）** 的实际代码架构、跨语言 FFI 边界、Windows 10/11 透明桌面合成管线、音画节拍同步机制与低资源占用设计，便于开发者维护、二次开发及性能调优。
+> 本文档准确描述 **Xiaoru Desktop Dynamic Tools（v0.5.1）** 的实际代码架构、跨语言 FFI 边界、Windows 10/11 透明桌面合成管线、音画节拍同步机制与低资源占用设计，便于开发者维护、二次开发及性能调优。
 
 ---
 

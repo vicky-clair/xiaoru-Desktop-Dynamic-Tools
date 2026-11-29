@@ -2,6 +2,11 @@
 
 All notable changes to **Xiaoru Desktop Dynamic Tools** are documented in this file.
 
+## [0.5.1] - 2026-11-29
+
+### Fixed
+- 修复动态视频壁纸（`.mp4` 等）下「填充 / 适应 / 拉伸 / 居中 / 跨区」缩放适配模式不生效的问题：通过 `IMFMediaEngineEx::UpdateVideoStream` 计算并应用精确的源画面裁剪矩形与目标像素矩形，支持切换缩放模式即时生效且无黑屏重启。
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

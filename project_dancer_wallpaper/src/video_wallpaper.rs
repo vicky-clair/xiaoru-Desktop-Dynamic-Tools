@@ -1,23 +1,25 @@
 //! Windows 10 / 11 原生硬件解码动态视频壁纸引擎（Media Foundation `IMFMediaEngine` + `WorkerW` 桌面底层）。
 //! - 零外部依赖（不打包 FFmpeg），直接调用系统自带 DXVA/D3D11 硬件解码播放 `.mp4 / .m4v / .mov / .wmv / .mkv / .webm`；
 //! - 兼容 Windows 10 与 Windows 11（含 24H2 新版 `Progman` 结构）桌面 `WorkerW` 图层挂载，不遮挡桌面图标与 3D 人偶；
+//! - 完整支持全部 5 种缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`），通过 `IMFMediaEngineEx::UpdateVideoStream` 实时切换无黑屏重启；
 //! - 与现有静态壁纸完全解耦：切回静态图或退出程序时立即销毁视频子窗口并刷新桌面，零残留、零冲突。
 
 use crate::dcomp::DisplayMonitor;
-use crate::wallpaper::MonitorWallpaperMode;
+use crate::wallpaper::{MonitorWallpaperMode, WallpaperFit};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use std::sync::{Arc, Once};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, InvalidateRect, UpdateWindow,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory,
+    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
     IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_PLAYBACK_HWND,
-    MF_VERSION, MFCreateAttributes, MFSTARTUP_NOSOCKET, MFStartup,
+    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+    MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION, MFARGB, MFCreateAttributes, MFSTARTUP_NOSOCKET,
+    MFStartup, MFVideoNormalizedRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -36,18 +38,20 @@ const VIDEO_WND_CLASS: PCWSTR = w!("XiaoruDesktopVideoWallpaperHost");
 static REGISTER_CLASS_ONCE: Once = Once::new();
 static MF_INIT_ONCE: Once = Once::new();
 
-/// Media Foundation 异步回调实现（必须提供给 `IMFMediaEngine` 以正常驱动播放状态机）。
+/// Media Foundation 异步回调实现（视频元数据就绪或尺寸变化时标记需要刷新缩放布局）。
 #[windows::core::implement(IMFMediaEngineNotify)]
 struct VideoEngineNotify {
-    ready: Arc<AtomicBool>,
+    needs_layout: Arc<AtomicBool>,
 }
 
 impl IMFMediaEngineNotify_Impl for VideoEngineNotify_Impl {
     fn EventNotify(&self, event: u32, _param1: usize, _param2: u32) -> windows::core::Result<()> {
-        if event == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32
+        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32
             || event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32
         {
-            self.ready.store(true, Ordering::Relaxed);
+            self.needs_layout.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -56,10 +60,57 @@ impl IMFMediaEngineNotify_Impl for VideoEngineNotify_Impl {
 /// 单个显示器（或跨屏区域）上的原生视频壁纸播放槽。
 struct VideoSlot {
     hwnd: HWND,
+    width: i32,
+    height: i32,
     engine: IMFMediaEngine,
+    engine_ex: Option<IMFMediaEngineEx>,
     _notify: IUnknown,
-    _ready: Arc<AtomicBool>,
+    needs_layout: Arc<AtomicBool>,
     path: PathBuf,
+}
+
+impl VideoSlot {
+    /// 根据当前 `WallpaperFit` 与视频原始分辨率，调用 `IMFMediaEngineEx::UpdateVideoStream` 实时更新画面裁剪与缩放。
+    /// 返回 `true` 表示已完成有效布局更新，`false` 表示视频元数据尚未就绪需稍后重试。
+    fn apply_fit(&self, fit: WallpaperFit) -> bool {
+        let Some(ex) = &self.engine_ex else {
+            return true;
+        };
+        let mut vid_w = 0u32;
+        let mut vid_h = 0u32;
+        unsafe {
+            let border = MFARGB {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbAlpha: 255,
+            };
+            if fit == WallpaperFit::Stretch {
+                let (src, dst) = compute_video_stream_layout(
+                    self.width,
+                    self.height,
+                    self.width.max(1) as u32,
+                    self.height.max(1) as u32,
+                    fit,
+                );
+                let _ = ex.UpdateVideoStream(Some(&src), Some(&dst), Some(&border));
+                return true;
+            }
+            if self
+                .engine
+                .GetNativeVideoSize(Some(&mut vid_w), Some(&mut vid_h))
+                .is_err()
+                || vid_w == 0
+                || vid_h == 0
+            {
+                return false;
+            }
+            let (src, dst) =
+                compute_video_stream_layout(self.width, self.height, vid_w, vid_h, fit);
+            let _ = ex.UpdateVideoStream(Some(&src), Some(&dst), Some(&border));
+            true
+        }
+    }
 }
 
 impl Drop for VideoSlot {
@@ -82,6 +133,8 @@ pub type ScreenRect = (i32, i32, i32, i32);
 pub struct VideoWallpaperManager {
     workerw: Option<HWND>,
     slots: Vec<VideoSlot>,
+    mode: Option<MonitorWallpaperMode>,
+    fit: WallpaperFit,
     paused: bool,
 }
 
@@ -101,12 +154,22 @@ impl VideoWallpaperManager {
         !self.slots.is_empty()
     }
 
+    /// 返回当前视频层生效的多屏分发模式。
+    pub fn active_mode(&self) -> Option<MonitorWallpaperMode> {
+        if self.slots.is_empty() {
+            None
+        } else {
+            self.mode
+        }
+    }
+
     /// 停止并销毁全部视频壁纸子窗口，立即还原下方的系统静态壁纸。
     pub fn stop_all(&mut self) {
         if self.slots.is_empty() {
             return;
         }
         self.slots.clear();
+        self.mode = None;
         if let Some(w) = self.workerw {
             unsafe {
                 let _ = InvalidateRect(w, None, true);
@@ -132,15 +195,36 @@ impl VideoWallpaperManager {
         }
     }
 
+    /// 实时更新全部活跃视频壁纸的缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`），无需重启视频。
+    pub fn set_fit(&mut self, fit: WallpaperFit) {
+        self.fit = fit;
+        for slot in &self.slots {
+            if !slot.apply_fit(fit) {
+                slot.needs_layout.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// 轮询并应用刚加载完元数据的视频槽位缩放布局（零开销原子检查，在事件循环中调用）。
+    pub fn sync_layout_if_needed(&self) {
+        for slot in &self.slots {
+            if slot.needs_layout.load(Ordering::Acquire) && slot.apply_fit(self.fit) {
+                slot.needs_layout.store(false, Ordering::Release);
+            }
+        }
+    }
+
     /// 为指定显示器矩形列表启动动态视频壁纸（每项 `(显示器矩形, 视频路径)`）。
     /// 支持 `SameAll`、`PerMonitor`、`SpanAcross`、`PrimaryOnly` 以及混合静/动态多屏场景。
     pub fn apply_slots(
         &mut self,
         assignments: &[(ScreenRect, PathBuf)],
+        mode: MonitorWallpaperMode,
+        fit: WallpaperFit,
         paused: bool,
     ) -> Result<(), String> {
-        // 先停止旧槽位，避免残留窗口或硬件解码器堆积
         self.stop_all();
+        self.fit = fit;
         if assignments.is_empty() {
             return Ok(());
         }
@@ -161,9 +245,11 @@ impl VideoWallpaperManager {
             let w = (right - left).max(1);
             let h = (bottom - top).max(1);
             match create_video_slot(workerw, x, y, w, h, path, paused) {
-                Ok(slot) => created.push(slot),
+                Ok(slot) => {
+                    slot.apply_fit(fit);
+                    created.push(slot);
+                }
                 Err(e) => {
-                    // 回滚已创建的槽位，确保无半残窗口
                     created.clear();
                     return Err(e);
                 }
@@ -171,6 +257,7 @@ impl VideoWallpaperManager {
         }
 
         self.slots = created;
+        self.mode = Some(mode);
         Ok(())
     }
 
@@ -244,6 +331,126 @@ impl VideoWallpaperManager {
     #[allow(dead_code)]
     pub fn first_active_path(&self) -> Option<&Path> {
         self.slots.first().map(|s| s.path.as_path())
+    }
+}
+
+/// 根据目标屏幕尺寸、视频原生分辨率与 `WallpaperFit` 计算 Media Foundation 源裁剪矩形与目标像素矩形。
+pub fn compute_video_stream_layout(
+    mon_w: i32,
+    mon_h: i32,
+    vid_w: u32,
+    vid_h: u32,
+    fit: WallpaperFit,
+) -> (MFVideoNormalizedRect, RECT) {
+    let mw = mon_w.max(1);
+    let mh = mon_h.max(1);
+    let vw = (vid_w.max(1)) as f64;
+    let vh = (vid_h.max(1)) as f64;
+    let full_src = MFVideoNormalizedRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+    };
+    let full_dst = RECT {
+        left: 0,
+        top: 0,
+        right: mw,
+        bottom: mh,
+    };
+
+    match fit {
+        // 拉伸：忽略原始宽高比，完整铺满目标屏幕
+        WallpaperFit::Stretch => (full_src, full_dst),
+
+        // 填充 / 跨区：保持原始宽高比等比放大铺满全屏，居中裁掉超出边缘（零黑边、零畸变）
+        WallpaperFit::Fill | WallpaperFit::Span => {
+            let mon_ar = mw as f64 / mh as f64;
+            let vid_ar = vw / vh;
+            if (vid_ar - mon_ar).abs() < 1e-4 {
+                (full_src, full_dst)
+            } else if vid_ar > mon_ar {
+                // 视频更宽：裁剪左右
+                let keep_w = (mon_ar / vid_ar).clamp(0.01, 1.0);
+                let margin = ((1.0 - keep_w) * 0.5) as f32;
+                (
+                    MFVideoNormalizedRect {
+                        left: margin,
+                        top: 0.0,
+                        right: 1.0 - margin,
+                        bottom: 1.0,
+                    },
+                    full_dst,
+                )
+            } else {
+                // 视频更高（如竖屏视频）：裁剪上下
+                let keep_h = (vid_ar / mon_ar).clamp(0.01, 1.0);
+                let margin = ((1.0 - keep_h) * 0.5) as f32;
+                (
+                    MFVideoNormalizedRect {
+                        left: 0.0,
+                        top: margin,
+                        right: 1.0,
+                        bottom: 1.0 - margin,
+                    },
+                    full_dst,
+                )
+            }
+        }
+
+        // 适应：保持原始宽高比完整显示整幅画面，四周留黑边
+        WallpaperFit::Fit => {
+            let scale = (mw as f64 / vw).min(mh as f64 / vh);
+            let dst_w = (vw * scale).round().clamp(1.0, mw as f64) as i32;
+            let dst_h = (vh * scale).round().clamp(1.0, mh as f64) as i32;
+            let dx = (mw - dst_w) / 2;
+            let dy = (mh - dst_h) / 2;
+            (
+                full_src,
+                RECT {
+                    left: dx,
+                    top: dy,
+                    right: dx + dst_w,
+                    bottom: dy + dst_h,
+                },
+            )
+        }
+
+        // 居中：按 1:1 原始像素尺寸居中显示（超出屏幕部分自动居中裁剪）
+        WallpaperFit::Center => {
+            let (src_l, src_r, dst_l, dst_r) = if vw <= mw as f64 {
+                let dw = vw.round() as i32;
+                let dx = (mw - dw) / 2;
+                (0.0f32, 1.0f32, dx, dx + dw)
+            } else {
+                let keep = (mw as f64 / vw).clamp(0.01, 1.0);
+                let m = ((1.0 - keep) * 0.5) as f32;
+                (m, 1.0 - m, 0, mw)
+            };
+            let (src_t, src_b, dst_t, dst_b) = if vh <= mh as f64 {
+                let dh = vh.round() as i32;
+                let dy = (mh - dh) / 2;
+                (0.0f32, 1.0f32, dy, dy + dh)
+            } else {
+                let keep = (mh as f64 / vh).clamp(0.01, 1.0);
+                let m = ((1.0 - keep) * 0.5) as f32;
+                (m, 1.0 - m, 0, mh)
+            };
+            (
+                MFVideoNormalizedRect {
+                    left: src_l,
+                    top: src_t,
+                    right: src_r,
+                    bottom: src_b,
+                },
+                RECT {
+                    left: dst_l,
+                    top: dst_t,
+                    right: dst_r,
+                    bottom: dst_b,
+                },
+            )
+        }
     }
 }
 
@@ -321,9 +528,9 @@ fn create_video_slot(
         );
         let _ = ShowWindow(hwnd, SW_SHOWNA);
 
-        let ready = Arc::new(AtomicBool::new(false));
+        let needs_layout = Arc::new(AtomicBool::new(true));
         let notify_obj: IMFMediaEngineNotify = VideoEngineNotify {
-            ready: ready.clone(),
+            needs_layout: needs_layout.clone(),
         }
         .into();
         let notify_unk: IUnknown = notify_obj
@@ -347,6 +554,7 @@ fn create_video_slot(
         let engine = factory
             .CreateInstance(0, &attrs)
             .map_err(|e| format!("创建硬件视频解码引擎失败: {e}"))?;
+        let engine_ex = engine.cast::<IMFMediaEngineEx>().ok();
 
         let _ = engine.SetMuted(true);
         let _ = engine.SetLoop(true);
@@ -357,15 +565,19 @@ fn create_video_slot(
         engine
             .SetSource(&bstr)
             .map_err(|e| format!("加载视频壁纸失败 ({}): {e}", path.display()))?;
+        let _ = engine.Load();
         if !paused {
             let _ = engine.Play();
         }
 
         Ok(VideoSlot {
             hwnd,
+            width: w,
+            height: h,
             engine,
+            engine_ex,
             _notify: notify_unk,
-            _ready: ready,
+            needs_layout,
             path: path.to_path_buf(),
         })
     }
@@ -486,12 +698,50 @@ unsafe extern "system" fn enum_find_workerw_proc(top_hwnd: HWND, lparam: LPARAM)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::RECT;
 
     #[test]
     fn mf_path_normalization_strips_unc_prefix() {
         let p = Path::new(r"\\?\C:\Wallpapers\demo.mp4");
         assert_eq!(normalize_mf_path(p), r"C:\Wallpapers\demo.mp4");
+    }
+
+    #[test]
+    fn compute_video_stream_layout_covers_all_fit_modes() {
+        // 竖屏 1080x1920 视频播放到 1920x1080 横屏显示器
+        let (src_fill, dst_fill) =
+            compute_video_stream_layout(1920, 1080, 1080, 1920, WallpaperFit::Fill);
+        assert_eq!(dst_fill.right - dst_fill.left, 1920);
+        assert_eq!(dst_fill.bottom - dst_fill.top, 1080);
+        assert!(
+            src_fill.top > 0.3 && src_fill.bottom < 0.7,
+            "填充应裁切上下"
+        );
+
+        let (src_fit, dst_fit) =
+            compute_video_stream_layout(1920, 1080, 1080, 1920, WallpaperFit::Fit);
+        assert_eq!(src_fit.top, 0.0);
+        assert_eq!(dst_fit.bottom - dst_fit.top, 1080);
+        assert!(
+            dst_fit.right - dst_fit.left < 700,
+            "适应应保持竖屏比例居中留黑边"
+        );
+
+        let (src_stretch, dst_stretch) =
+            compute_video_stream_layout(1920, 1080, 1080, 1920, WallpaperFit::Stretch);
+        assert_eq!(src_stretch.left, 0.0);
+        assert_eq!(src_stretch.top, 0.0);
+        assert_eq!(src_stretch.right, 1.0);
+        assert_eq!(src_stretch.bottom, 1.0);
+        assert_eq!(dst_stretch.right, 1920);
+        assert_eq!(dst_stretch.bottom, 1080);
+
+        // 小视频 1280x720 居中到 1920x1080 显示器
+        let (_, dst_center) =
+            compute_video_stream_layout(1920, 1080, 1280, 720, WallpaperFit::Center);
+        assert_eq!(dst_center.left, 320);
+        assert_eq!(dst_center.top, 180);
+        assert_eq!(dst_center.right - dst_center.left, 1280);
+        assert_eq!(dst_center.bottom - dst_center.top, 720);
     }
 
     #[test]
@@ -558,5 +808,93 @@ mod tests {
         );
         assert_eq!(prim.len(), 1);
         assert_eq!(prim[0].0, (0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn real_mf_engine_update_video_stream_smoke() {
+        let Ok(sample_str) = std::env::var("XDDT_TEST_MP4") else {
+            return;
+        };
+        let sample = Path::new(&sample_str);
+        if !sample.exists() {
+            return;
+        }
+        ensure_mf_and_window_class().unwrap();
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                VIDEO_WND_CLASS,
+                w!("XiaoruVideoTest"),
+                WS_DISABLED,
+                0,
+                0,
+                320,
+                180,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap();
+            let ready = Arc::new(AtomicBool::new(false));
+            let notify_obj: IMFMediaEngineNotify = VideoEngineNotify {
+                needs_layout: ready.clone(),
+            }
+            .into();
+            let notify_unk: IUnknown = notify_obj.cast().unwrap();
+            let mut attrs_opt = None;
+            MFCreateAttributes(&mut attrs_opt, 4).unwrap();
+            let attrs = attrs_opt.unwrap();
+            attrs
+                .SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify_unk)
+                .unwrap();
+            attrs
+                .SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd.0 as usize as u64)
+                .unwrap();
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
+                    .unwrap();
+            let engine = factory.CreateInstance(0, &attrs).unwrap();
+            let ex: IMFMediaEngineEx = engine.cast().unwrap();
+            let _ = engine.SetMuted(true);
+            let bstr = BSTR::from(normalize_mf_path(sample).as_str());
+            engine.SetSource(&bstr).unwrap();
+
+            for _ in 0..40 {
+                if ready.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let mut vw = 0u32;
+            let mut vh = 0u32;
+            let size_res = engine.GetNativeVideoSize(Some(&mut vw), Some(&mut vh));
+            let (src, dst) = compute_video_stream_layout(
+                1920,
+                1080,
+                vw.max(1920),
+                vh.max(1080),
+                WallpaperFit::Stretch,
+            );
+            let border = MFARGB {
+                rgbBlue: 0,
+                rgbGreen: 0,
+                rgbRed: 0,
+                rgbAlpha: 255,
+            };
+            let upd_res = ex.UpdateVideoStream(Some(&src), Some(&dst), Some(&border));
+            eprintln!(
+                "MF smoke: ready={}, size={:?} ({}x{}), UpdateVideoStream={:?}",
+                ready.load(Ordering::Acquire),
+                size_res,
+                vw,
+                vh,
+                upd_res
+            );
+            let _ = engine.Shutdown();
+            let _ = DestroyWindow(hwnd);
+            assert!(upd_res.is_ok(), "UpdateVideoStream 失败: {:?}", upd_res);
+        }
     }
 }
