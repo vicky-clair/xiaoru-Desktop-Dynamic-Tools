@@ -9,7 +9,10 @@ use crate::wallpaper::{MonitorWallpaperMode, WallpaperFit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, GetStockObject, HBRUSH, InvalidateRect, UpdateWindow,
 };
@@ -466,7 +469,12 @@ unsafe extern "system" fn video_host_wnd_proc(
 fn ensure_mf_and_window_class() -> Result<(), String> {
     let mut mf_err: Option<String> = None;
     MF_INIT_ONCE.call_once(|| unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // UI 主线程由 winit/tray/Shell 初始化为 STA；此处显式校验返回码，放行 S_OK/S_FALSE/RPC_E_CHANGED_MODE
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+            mf_err = Some(format!("初始化 COM 线程套间失败: {hr:?}"));
+            return;
+        }
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
             mf_err = Some(format!("初始化 Windows Media Foundation 失败: {e}"));
         }
@@ -475,6 +483,7 @@ fn ensure_mf_and_window_class() -> Result<(), String> {
         return Err(e);
     }
 
+    let mut cls_err: Option<String> = None;
     REGISTER_CLASS_ONCE.call_once(|| unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
@@ -484,8 +493,16 @@ fn ensure_mf_and_window_class() -> Result<(), String> {
             lpszClassName: VIDEO_WND_CLASS,
             ..Default::default()
         };
-        let _ = RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0 {
+            let err = GetLastError();
+            if err != ERROR_CLASS_ALREADY_EXISTS {
+                cls_err = Some(format!("注册视频壁纸窗口类失败: {err:?}"));
+            }
+        }
     });
+    if let Some(e) = cls_err {
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -583,6 +600,11 @@ fn create_video_slot(
     }
 }
 
+/// 剥离 Windows 扩展路径前缀 `\\?\`（Media Foundation `SetSource` 在部分系统上不接受扩展 UNC 前缀）。
+fn strip_unc_prefix(raw: &str) -> String {
+    raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+}
+
 /// 规范化本地视频路径，去除可能影响 Media Foundation 解析的 `\\?\` 扩展前缀。
 fn normalize_mf_path(path: &Path) -> String {
     let raw = path
@@ -590,11 +612,7 @@ fn normalize_mf_path(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .to_string();
-    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        raw
-    }
+    strip_unc_prefix(&raw)
 }
 
 fn virtual_screen_origin() -> (i32, i32) {
@@ -611,8 +629,8 @@ fn virtual_screen_rect() -> (i32, i32, i32, i32) {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1080),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     }
 }
@@ -701,8 +719,23 @@ mod tests {
 
     #[test]
     fn mf_path_normalization_strips_unc_prefix() {
-        let p = Path::new(r"\\?\C:\Wallpapers\demo.mp4");
-        assert_eq!(normalize_mf_path(p), r"C:\Wallpapers\demo.mp4");
+        assert_eq!(
+            strip_unc_prefix(r"\\?\C:\Wallpapers\demo.mp4"),
+            r"C:\Wallpapers\demo.mp4"
+        );
+        assert_eq!(
+            strip_unc_prefix(r"C:\Wallpapers\demo.mp4"),
+            r"C:\Wallpapers\demo.mp4"
+        );
+        // 真实临时文件经 canonicalize() 后在 Windows 上会带 \\?\ 前缀，验证 normalize_mf_path 能正确剥离
+        let tmp = std::env::temp_dir().join("xddt_mf_path_norm_test.mp4");
+        let _ = std::fs::write(&tmp, b"dummy");
+        let normalized = normalize_mf_path(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            !normalized.starts_with(r"\\?\"),
+            "规范化路径不应残留 \\\\?\\ 前缀: {normalized}"
+        );
     }
 
     #[test]
@@ -813,10 +846,15 @@ mod tests {
     #[test]
     fn real_mf_engine_update_video_stream_smoke() {
         let Ok(sample_str) = std::env::var("XDDT_TEST_MP4") else {
+            eprintln!("[skip] real_mf_engine_update_video_stream_smoke: XDDT_TEST_MP4 not set");
             return;
         };
         let sample = Path::new(&sample_str);
         if !sample.exists() {
+            eprintln!(
+                "[skip] real_mf_engine_update_video_stream_smoke: file not found ({})",
+                sample.display()
+            );
             return;
         }
         ensure_mf_and_window_class().unwrap();

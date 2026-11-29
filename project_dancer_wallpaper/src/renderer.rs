@@ -704,6 +704,9 @@ mod tests {
             .join("BoA_Black.dcz");
         let dmp = root.join("Motions").join("073.dmp");
         if !boa.exists() || !dmp.exists() {
+            eprintln!(
+                "[skip] gpu_render_single_and_cfg_group_with_transparent_bg: importable_assets not present"
+            );
             return;
         }
 

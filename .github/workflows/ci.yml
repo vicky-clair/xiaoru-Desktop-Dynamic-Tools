@@ -36,4 +36,8 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: project_dancer_wallpaper
-        run: cargo test --lib
+        run: cargo test -- --nocapture
+
+      - name: Build Rust release binary
+        working-directory: project_dancer_wallpaper
+        run: cargo build --release

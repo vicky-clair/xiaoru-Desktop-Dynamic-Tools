@@ -15,6 +15,7 @@ importable_assets/
 # 本地临时参考、审计报告与工具缓存（不提交至公开代码仓库）
 reference_legacy_app/
 AUDIT_REVIEW.md
+REAUDIT_REVIEW.md
 .memsearch/
 
 # 操作系统 / 编辑器临时文件
