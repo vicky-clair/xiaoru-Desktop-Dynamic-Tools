@@ -286,6 +286,43 @@ impl WallpaperPlaylist {
         batch
     }
 
+    /// 一次性连续向前取出 `count` 张不同壁纸（用于「每屏独立」点上一张）。
+    pub fn take_prev_batch(&mut self, count: usize, shuffle: bool) -> Vec<PathBuf> {
+        let k = count.max(1).min(self.entries.len().max(1));
+        let mut batch = Vec::with_capacity(k);
+        for _ in 0..k {
+            if let Some(p) = self.step_prev(shuffle) {
+                batch.push(p);
+            }
+        }
+        batch
+    }
+
+    /// 一次性随机取出 `count` 张互不重复的壁纸（用于「每屏独立」点随机）。
+    pub fn take_random_batch(&mut self, count: usize, shuffle: bool) -> Vec<PathBuf> {
+        let k = count.max(1).min(self.entries.len().max(1));
+        let mut batch = Vec::with_capacity(k);
+        let mut used = HashSet::with_capacity(k);
+        for _ in 0..(k * 4) {
+            if batch.len() >= k {
+                break;
+            }
+            if let Some(p) = self.jump_random(shuffle)
+                && used.insert(p.clone())
+            {
+                batch.push(p);
+            }
+        }
+        while batch.len() < k {
+            if let Some(p) = self.step_next(shuffle) {
+                batch.push(p);
+            } else {
+                break;
+            }
+        }
+        batch
+    }
+
     pub fn step_prev(&mut self, shuffle: bool) -> Option<PathBuf> {
         let n = self.entries.len();
         if n == 0 {
@@ -438,16 +475,38 @@ pub fn get_current_os_wallpaper() -> Option<PathBuf> {
     }
 }
 
-/// 查询当前系统通过 `IDesktopWallpaper` 可见的显示器数量。
+/// 枚举 `IDesktopWallpaper` 中当前实际连接并处于活动状态的显示器设备路径列表
+/// （自动跳过已断开/无有效矩形的历史幽灵显示器条目，避免每屏独立壁纸错配）。
+unsafe fn collect_active_monitor_ids(dw: &IDesktopWallpaper) -> Vec<windows::core::PWSTR> {
+    let total = unsafe { dw.GetMonitorDevicePathCount().unwrap_or(0) };
+    let mut active = Vec::new();
+    for i in 0..total {
+        if let Ok(mon_id) = unsafe { dw.GetMonitorDevicePathAt(i) } {
+            if unsafe { dw.GetMonitorRECT(PCWSTR(mon_id.0)).is_ok() } {
+                active.push(mon_id);
+            } else {
+                unsafe { CoTaskMemFree(Some(mon_id.0 as *const c_void)) };
+            }
+        }
+    }
+    active
+}
+
+/// 查询当前系统通过 `IDesktopWallpaper` 可见的活跃显示器数量。
 pub fn desktop_monitor_count() -> usize {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if let Ok(dw) =
             CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
-            && let Ok(cnt) = dw.GetMonitorDevicePathCount()
-            && cnt > 0
         {
-            return cnt as usize;
+            let ids = collect_active_monitor_ids(&dw);
+            let cnt = ids.len();
+            for id in ids {
+                CoTaskMemFree(Some(id.0 as *const c_void));
+            }
+            if cnt > 0 {
+                return cnt;
+            }
         }
     }
     1
@@ -466,6 +525,9 @@ pub fn apply_os_wallpapers(
 
     let effective_fit = if mode == MonitorWallpaperMode::SpanAcross {
         WallpaperFit::Span
+    } else if fit == WallpaperFit::Span {
+        // 非跨屏模式（尤其是每屏独立）下不能保留 DWPOS_SPAN，否则 Windows 会强制把一张图跨屏铺满
+        WallpaperFit::Fill
     } else {
         fit
     };
@@ -486,9 +548,12 @@ pub fn apply_os_wallpapers(
                 MonitorWallpaperMode::PrimaryOnly => {
                     let native = prepare_native_wallpaper(first, cache_dir, 0)?;
                     let wide = to_wide_null(native.as_os_str());
-                    if let Ok(mon_id) = dw.GetMonitorDevicePathAt(0) {
-                        let res = dw.SetWallpaper(PCWSTR(mon_id.0), PCWSTR(wide.as_ptr()));
-                        CoTaskMemFree(Some(mon_id.0 as *const c_void));
+                    let active_ids = collect_active_monitor_ids(&dw);
+                    if let Some(first_id) = active_ids.first() {
+                        let res = dw.SetWallpaper(PCWSTR(first_id.0), PCWSTR(wide.as_ptr()));
+                        for id in active_ids {
+                            CoTaskMemFree(Some(id.0 as *const c_void));
+                        }
                         res.map_err(|e| format!("设置主屏壁纸失败: {e}"))?;
                     } else {
                         dw.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr()))
@@ -496,14 +561,34 @@ pub fn apply_os_wallpapers(
                     }
                 }
                 MonitorWallpaperMode::PerMonitor => {
-                    let count = dw.GetMonitorDevicePathCount().unwrap_or(1).max(1) as usize;
-                    for i in 0..count {
-                        let src = &image_paths[i % image_paths.len()];
-                        let native = prepare_native_wallpaper(src, cache_dir, i)?;
+                    let active_ids = collect_active_monitor_ids(&dw);
+                    if active_ids.is_empty() {
+                        let native = prepare_native_wallpaper(first, cache_dir, 0)?;
                         let wide = to_wide_null(native.as_os_str());
-                        if let Ok(mon_id) = dw.GetMonitorDevicePathAt(i as u32) {
-                            let _ = dw.SetWallpaper(PCWSTR(mon_id.0), PCWSTR(wide.as_ptr()));
-                            CoTaskMemFree(Some(mon_id.0 as *const c_void));
+                        dw.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr()))
+                            .map_err(|e| format!("设置桌面壁纸失败: {e}"))?;
+                    } else {
+                        let mut last_err: Option<String> = None;
+                        for (i, mon_id) in active_ids.iter().enumerate() {
+                            let src = &image_paths[i % image_paths.len()];
+                            match prepare_native_wallpaper(src, cache_dir, i) {
+                                Ok(native) => {
+                                    let wide = to_wide_null(native.as_os_str());
+                                    if let Err(e) =
+                                        dw.SetWallpaper(PCWSTR(mon_id.0), PCWSTR(wide.as_ptr()))
+                                    {
+                                        last_err =
+                                            Some(format!("设置显示器 #{} 壁纸失败: {e}", i + 1));
+                                    }
+                                }
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        for id in active_ids {
+                            CoTaskMemFree(Some(id.0 as *const c_void));
+                        }
+                        if let Some(e) = last_err {
+                            return Err(e);
                         }
                     }
                 }

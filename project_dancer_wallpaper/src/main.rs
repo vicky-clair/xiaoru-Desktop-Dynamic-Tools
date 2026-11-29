@@ -78,6 +78,7 @@ struct App {
     panel_visible: bool,
 
     playlist: WallpaperPlaylist,
+    current_monitor_wallpapers: Vec<PathBuf>,
     scanning_wallpapers: bool,
     next_slide_at: Option<Instant>,
 
@@ -157,6 +158,7 @@ impl App {
             panel: None,
             panel_visible: show_panel,
             playlist: WallpaperPlaylist::new(),
+            current_monitor_wallpapers: Vec::new(),
             scanning_wallpapers: false,
             next_slide_at,
             frame_f: 0.0,
@@ -385,30 +387,36 @@ impl App {
 
     fn apply_wallpapers_batch(&mut self, paths: Vec<PathBuf>) {
         let cache = AppConfig::data_dir().join("wallpapers");
-        match apply_os_wallpapers(
-            &paths,
-            self.cfg.wallpaper_fit,
-            self.cfg.wallpaper_monitor_mode,
-            &cache,
-        ) {
+        let mode = self.cfg.wallpaper_monitor_mode;
+        match apply_os_wallpapers(&paths, self.cfg.wallpaper_fit, mode, &cache) {
             Ok(applied) => {
+                self.current_monitor_wallpapers = paths.clone();
                 self.cfg.push_wallpaper_history(applied.clone());
-                let name = applied
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Wallpaper");
-                self.set_toast(format!("已应用壁纸：{name}"));
+                let msg = if mode == MonitorWallpaperMode::PerMonitor && paths.len() > 1 {
+                    format!("已为 {} 块屏幕分别应用不同壁纸", paths.len())
+                } else {
+                    let name = applied
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Wallpaper");
+                    format!("已应用壁纸：{name}")
+                };
+                self.set_toast(msg);
             }
             Err(e) => self.set_toast(e),
         }
     }
 
-    fn step_wallpaper_next(&mut self) {
-        let need = if self.cfg.wallpaper_monitor_mode == MonitorWallpaperMode::PerMonitor {
+    fn desired_wallpaper_batch_len(&self) -> usize {
+        if self.cfg.wallpaper_monitor_mode == MonitorWallpaperMode::PerMonitor {
             desktop_monitor_count()
         } else {
             1
-        };
+        }
+    }
+
+    fn step_wallpaper_next(&mut self) {
+        let need = self.desired_wallpaper_batch_len();
         let batch = self
             .playlist
             .take_next_batch(need, self.cfg.slideshow_shuffle);
@@ -421,8 +429,12 @@ impl App {
     }
 
     fn step_wallpaper_prev(&mut self) {
-        if let Some(p) = self.playlist.step_prev(self.cfg.slideshow_shuffle) {
-            self.apply_wallpapers_batch(vec![p]);
+        let need = self.desired_wallpaper_batch_len();
+        let batch = self
+            .playlist
+            .take_prev_batch(need, self.cfg.slideshow_shuffle);
+        if !batch.is_empty() {
+            self.apply_wallpapers_batch(batch);
             self.reset_slideshow_timer();
         } else {
             self.set_toast("壁纸图库为空，请先添加壁纸目录".to_string());
@@ -430,8 +442,12 @@ impl App {
     }
 
     fn step_wallpaper_random(&mut self) {
-        if let Some(p) = self.playlist.jump_random(self.cfg.slideshow_shuffle) {
-            self.apply_wallpapers_batch(vec![p]);
+        let need = self.desired_wallpaper_batch_len();
+        let batch = self
+            .playlist
+            .take_random_batch(need, self.cfg.slideshow_shuffle);
+        if !batch.is_empty() {
+            self.apply_wallpapers_batch(batch);
             self.reset_slideshow_timer();
         }
     }
@@ -1149,10 +1165,24 @@ impl ApplicationHandler<UserEvent> for App {
                     if actions.wp_random {
                         self.step_wallpaper_random();
                     }
-                    if actions.wallpaper_fit_changed
-                        && let Some(wp) = self.cfg.current_wallpaper.clone()
-                    {
-                        self.apply_wallpapers_batch(vec![wp]);
+                    if actions.wallpaper_fit_changed {
+                        let need = self.desired_wallpaper_batch_len();
+                        if need > 1 && self.current_monitor_wallpapers.len() < need {
+                            // 刚切到「每屏独立」时立即按活跃屏幕数抓取不同壁纸，避免多屏显示同一张图
+                            if !self.playlist.is_empty() {
+                                let batch = self
+                                    .playlist
+                                    .take_next_batch(need, self.cfg.slideshow_shuffle);
+                                self.apply_wallpapers_batch(batch);
+                            } else if let Some(wp) = self.cfg.current_wallpaper.clone() {
+                                self.apply_wallpapers_batch(vec![wp]);
+                            }
+                        } else if !self.current_monitor_wallpapers.is_empty() {
+                            let batch = self.current_monitor_wallpapers.clone();
+                            self.apply_wallpapers_batch(batch);
+                        } else if let Some(wp) = self.cfg.current_wallpaper.clone() {
+                            self.apply_wallpapers_batch(vec![wp]);
+                        }
                     }
                     if actions.slideshow_changed {
                         self.reset_slideshow_timer();
