@@ -1,6 +1,10 @@
 //! 应用持久化配置（`config.json`）与 3D 角色/动作/舞曲/音频资产目录扫描索引。
 
-use crate::wallpaper::{WallpaperFit, get_current_os_wallpaper};
+use crate::choreo::resolve_sequence_sound;
+use crate::ffi::SequenceHandle;
+use crate::formation::cfg_has_valid_dancer;
+use crate::i18n::{UiLang, UiTheme};
+use crate::wallpaper::{MonitorWallpaperMode, WallpaperFit, get_current_os_wallpaper};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +55,14 @@ pub struct AppConfig {
     pub music_auto_next: bool,
     /// 用户关联的外部资产根目录列表
     pub asset_folders: Vec<PathBuf>,
+    /// 界面语言（中文 / English / 日本語）
+    pub ui_lang: UiLang,
+    /// 界面明暗主题（深色 / 浅色）
+    pub ui_theme: UiTheme,
+    /// 多显示器壁纸分发模式
+    pub wallpaper_monitor_mode: MonitorWallpaperMode,
+    /// 桌面 3D 人偶所在显示器索引（0 = 主屏）
+    pub dancer_monitor_idx: usize,
     /// 系统壁纸适配模式
     pub wallpaper_fit: WallpaperFit,
     /// 当前生效的壁纸路径
@@ -92,6 +104,10 @@ impl Default for AppConfig {
             music_muted: false,
             music_auto_next: true,
             asset_folders: Vec::new(),
+            ui_lang: UiLang::Zh,
+            ui_theme: UiTheme::Dark,
+            wallpaper_monitor_mode: MonitorWallpaperMode::SameAll,
+            dancer_monitor_idx: 0,
             wallpaper_fit: WallpaperFit::Fill,
             current_wallpaper: get_current_os_wallpaper(),
             wallpaper_history: Vec::new(),
@@ -343,24 +359,81 @@ impl AssetCatalog {
     }
 
     /// 在舞曲列表中切换到上一首或下一首（支持首尾循环）。
-    pub fn next_sequence(&self, current: Option<&Path>, step_back: bool) -> Option<PathBuf> {
+    /// 当 `require_sound == true` 时，自动跳过无配乐的短片段 `.dsq`，确保音乐连续播放不断档。
+    pub fn next_sequence(
+        &self,
+        current: Option<&Path>,
+        step_back: bool,
+        require_sound: bool,
+    ) -> Option<PathBuf> {
         if self.sequences.is_empty() {
             return None;
         }
         let n = self.sequences.len();
-        let cur_idx = current.and_then(|cp| {
+        let start = current.and_then(|cp| {
             let cl = cp.to_string_lossy().to_ascii_lowercase();
             self.sequences
                 .iter()
                 .position(|e| e.path.to_string_lossy().to_ascii_lowercase() == cl)
         });
-        let next_idx = match cur_idx {
-            Some(i) if step_back => (i + n - 1) % n,
-            Some(i) => (i + 1) % n,
-            None => 0,
-        };
-        Some(self.sequences[next_idx].path.clone())
+
+        for step in 1..=n {
+            let idx = match start {
+                Some(i) if step_back => (i + n - (step % n)) % n,
+                Some(i) => (i + step) % n,
+                None => (step - 1) % n,
+            };
+            let cand = &self.sequences[idx].path;
+            if !require_sound {
+                return Some(cand.clone());
+            }
+            if let Ok(sh) = SequenceHandle::load_file(cand)
+                && resolve_sequence_sound(cand, &sh.sound_file, self).is_some()
+            {
+                return Some(cand.clone());
+            }
+        }
+        Some(self.sequences[0].path.clone())
     }
+}
+
+/// 扫描指定音频文件所在目录下的全部受支持本地音乐，用于本地音乐连续顺序播放。
+pub fn scan_sibling_audio_files(file: &Path) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return vec![file.to_path_buf()];
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![file.to_path_buf()];
+    };
+    let mut list: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "emp"
+                    )
+                })
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        a.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(
+                &b.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            )
+    });
+    if list.is_empty() {
+        list.push(file.to_path_buf());
+    }
+    list
 }
 
 fn sort_asset_entries(list: &mut [AssetEntry]) {
@@ -447,9 +520,14 @@ fn find_default_asset_root() -> Option<PathBuf> {
     })
 }
 
-/// 判断 `.dcz` 文件是否属于极小体积的非人形道具（如 216B 海报面片/方块）。
+/// 判断 `.dcz` / `.dco` 文件是否属于极小体积的非人形道具（如 216B 海报面片/方块）。
+/// `.cfg` 文本组合配置文件本身小于 4 KB，不判定为道具。
 pub fn is_likely_prop_dcz(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.len() < 4096)
+    let is_mesh = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dcz") || e.eq_ignore_ascii_case("dco"));
+    is_mesh && std::fs::metadata(path).is_ok_and(|m| m.len() < 4096)
 }
 
 /// 递归遍历资产目录，将 `.dcz / .dco / .dmp / .dsq` 及各类音频文件分类归档至索引。
@@ -487,6 +565,15 @@ fn collect_assets_recursive(
                     // 目录批量索引时自动跳过 < 4 KB 的平面海报/道具面片，确保下拉框均为完整 3D 人偶
                     if !is_likely_prop_dcz(&path) && seen_chars.insert(key) {
                         cat.characters.push(AssetEntry { name, path });
+                    }
+                }
+                "cfg" => {
+                    // 索引包含有效 3D 人偶的角色组合/编队配置（标记 [组合] 便于筛选）
+                    if cfg_has_valid_dancer(&path) && seen_chars.insert(key) {
+                        cat.characters.push(AssetEntry {
+                            name: format!("{name} [组合]"),
+                            path,
+                        });
                     }
                 }
                 "dmp" => {

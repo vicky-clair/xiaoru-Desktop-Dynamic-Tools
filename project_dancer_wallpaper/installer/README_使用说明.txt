@@ -1,4 +1,4 @@
-Xiaoru Desktop Dynamic Tools (v0.3.1) — 快速使用说明
+Xiaoru Desktop Dynamic Tools (v0.4.0) — 快速使用说明
 =======================================================
 
 1. 系统托盘与桌面操作

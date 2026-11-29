@@ -1,9 +1,11 @@
 //! DirectX 12 离屏 3D 人偶渲染器（`wgpu` + `LayeredPresenter`）。
-//! 每帧调用 Zig SIMD 内核更新蒙皮顶点缓冲区，渲染至预乘 Alpha 的 `Bgra8UnormSrgb` 离屏纹理，
-//! 再通过 staging buffer 读回并原子提交给 Win32 透明分层窗口，实现全系统零白边透明合成。
+//! 支持单人模型（`.dcz`/`.dco`）、多层叠加服饰与多人编队组合（`.cfg`）同屏渲染：
+//! 每帧调用 Zig SIMD 内核更新各角色蒙皮顶点缓冲区，在共享深度缓冲的单个 DX12 通道内
+//! 绘制全部角色至预乘 Alpha 的 `Bgra8UnormSrgb` 离屏纹理，再原子提交给 Win32 透明窗口。
 
 use crate::dcomp::LayeredPresenter;
-use crate::ffi::{CharacterHandle, GpuVertex, MotionPoolHandle, resolve_texture_path};
+use crate::ffi::{GpuVertex, MotionPoolHandle, resolve_texture_path};
+use crate::formation::CharacterGroup;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 const RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
-/// 上传至着色器的每帧 Uniform 数据（需满足 16 字节对齐）。
+/// 上传至着色器的每角色 Uniform 数据（需满足 16 字节对齐）。
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct Uniforms {
@@ -25,6 +27,17 @@ struct SubMeshGpu {
     index_buf: wgpu::Buffer,
     index_count: u32,
     tex_bind_group: wgpu::BindGroup,
+}
+
+/// 单个同屏角色实例的 GPU 渲染资源（支持多人编队与多层叠加）。
+struct GpuActor {
+    vertex_buf: wgpu::Buffer,
+    cpu_verts: Vec<GpuVertex>,
+    submeshes: Vec<SubMeshGpu>,
+    uniform_buf: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    offset: Vec3,
+    yaw_deg: f32,
 }
 
 /// 共享的 DirectX 12 低功耗 GPU 上下文（同时服务 3D 人偶与托盘控制面板）。
@@ -71,7 +84,7 @@ impl GpuContext {
     }
 }
 
-/// 桌面 3D 透明人偶渲染器。
+/// 桌面 3D 透明人偶渲染器（支持单人与 `.cfg` 多人群舞）。
 pub struct DancerRenderer {
     presenter: Option<LayeredPresenter>,
     width: u32,
@@ -82,13 +95,11 @@ pub struct DancerRenderer {
     depth_view: wgpu::TextureView,
     readback_buf: wgpu::Buffer,
     pipeline: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
+    uniform_bgl: wgpu::BindGroupLayout,
     tex_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    vertex_buf: Option<wgpu::Buffer>,
-    cpu_verts: Vec<GpuVertex>,
-    submeshes: Vec<SubMeshGpu>,
+    actors: Vec<GpuActor>,
+    camera_dist: f32,
 }
 
 impl DancerRenderer {
@@ -154,28 +165,6 @@ impl DancerRenderer {
                         },
                     ],
                 });
-
-        let uniform_init = Uniforms {
-            mvp: Mat4::IDENTITY.to_cols_array_2d(),
-            model_rot: Mat4::IDENTITY.to_cols_array_2d(),
-            opacity_pad: [1.0, 0.0, 0.0, 0.0],
-        };
-        let uniform_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dancer-uniform-buf"),
-                contents: bytemuck::bytes_of(&uniform_init),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-        let uniform_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dancer-uniform-bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
-        });
 
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("dancer-linear-sampler"),
@@ -277,13 +266,11 @@ impl DancerRenderer {
             depth_view,
             readback_buf,
             pipeline,
-            uniform_buf,
-            uniform_bind_group,
+            uniform_bgl,
             tex_bind_group_layout,
             sampler,
-            vertex_buf: None,
-            cpu_verts: Vec::new(),
-            submeshes: Vec::new(),
+            actors: Vec::new(),
+            camera_dist: 2.45,
         })
     }
 
@@ -308,104 +295,142 @@ impl DancerRenderer {
         }
     }
 
-    /// 上传新角色模型的初始顶点缓冲、子网格索引缓冲及全部材质贴图至 GPU。
-    pub fn upload_character(&mut self, gpu: &GpuContext, ch: &CharacterHandle) {
-        self.cpu_verts = vec![GpuVertex::zeroed(); ch.vertex_count];
-        ch.evaluate_pose(None, 0, 0.0, &mut self.cpu_verts);
+    /// 上传角色组（单人模型或 `.cfg` 多人/多层组合）的全部顶点、索引、贴图与每角色 Uniform 缓冲。
+    pub fn upload_group(&mut self, gpu: &GpuContext, group: &CharacterGroup) {
+        self.actors.clear();
+        self.camera_dist = group.camera_dist;
 
-        let vbuf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dancer-vbuf"),
-                contents: bytemuck::cast_slice(&self.cpu_verts),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-        self.vertex_buf = Some(vbuf);
+        let uniform_init = Uniforms {
+            mvp: Mat4::IDENTITY.to_cols_array_2d(),
+            model_rot: Mat4::IDENTITY.to_cols_array_2d(),
+            opacity_pad: [1.0, 0.0, 0.0, 0.0],
+        };
 
-        self.submeshes.clear();
-        for (mi, mat) in ch.materials.iter().enumerate() {
-            if mat.indices.is_empty() {
-                continue;
-            }
-            let ibuf = gpu
+        for inst in &group.actors {
+            let ch = &inst.handle;
+            let mut cpu_verts = vec![GpuVertex::zeroed(); ch.vertex_count];
+            ch.evaluate_pose(None, 0, 0.0, &mut cpu_verts);
+
+            let vertex_buf = gpu
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("dancer-ibuf"),
-                    contents: bytemuck::cast_slice(&mat.indices),
-                    usage: wgpu::BufferUsages::INDEX,
+                    label: Some("dancer-vbuf"),
+                    contents: bytemuck::cast_slice(&cpu_verts),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
 
-            let (rgba, tw, th) = load_material_rgba(&ch.path, &mat.tex_name, mi);
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("dancer-mat-tex"),
-                size: wgpu::Extent3d {
-                    width: tw,
-                    height: th,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * tw),
-                    rows_per_image: Some(th),
-                },
-                wgpu::Extent3d {
-                    width: tw,
-                    height: th,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("dancer-tex-bg"),
-                layout: &self.tex_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
+            let uniform_buf = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("dancer-actor-uniform-buf"),
+                    contents: bytemuck::bytes_of(&uniform_init),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+
+            let uniform_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dancer-actor-uniform-bg"),
+                layout: &self.uniform_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
             });
 
-            self.submeshes.push(SubMeshGpu {
-                index_buf: ibuf,
-                index_count: mat.indices.len() as u32,
-                tex_bind_group: bg,
+            let mut submeshes = Vec::new();
+            for (mi, mat) in ch.materials.iter().enumerate() {
+                if mat.indices.is_empty() {
+                    continue;
+                }
+                let ibuf = gpu
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("dancer-ibuf"),
+                        contents: bytemuck::cast_slice(&mat.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+
+                let (rgba, tw, th) = load_material_rgba(&ch.path, &mat.tex_name, mi);
+                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("dancer-mat-tex"),
+                    size: wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * tw),
+                        rows_per_image: Some(th),
+                    },
+                    wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("dancer-tex-bg"),
+                    layout: &self.tex_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+
+                submeshes.push(SubMeshGpu {
+                    index_buf: ibuf,
+                    index_count: mat.indices.len() as u32,
+                    tex_bind_group: bg,
+                });
+            }
+
+            self.actors.push(GpuActor {
+                vertex_buf,
+                cpu_verts,
+                submeshes,
+                uniform_buf,
+                uniform_bind_group,
+                offset: Vec3::from_array(inst.offset),
+                yaw_deg: inst.yaw_deg,
             });
         }
     }
 
-    /// 渲染单帧 3D 人偶并原子呈现到桌面透明窗口。
+    /// 渲染单帧（支持单人或 `.cfg` 多人群舞）并原子呈现到桌面透明窗口。
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         gpu: &GpuContext,
-        character: Option<&CharacterHandle>,
+        group: Option<&CharacterGroup>,
         motion: Option<&MotionPoolHandle>,
         clip_idx: u32,
         frame_f: f32,
         yaw_deg: f32,
         opacity: f32,
     ) {
-        self.render_to_readback(gpu, character, motion, clip_idx, frame_f, yaw_deg, opacity);
+        self.render_to_readback(gpu, group, motion, clip_idx, frame_f, yaw_deg, opacity);
 
         let slice = self.readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -423,43 +448,54 @@ impl DancerRenderer {
         }
     }
 
-    /// 执行 SIMD 蒙皮、提交 DX12 渲染通道并将结果拷贝至读回缓冲。
+    /// 执行逐角色 SIMD 蒙皮、提交 DX12 渲染通道并将结果拷贝至读回缓冲。
     #[allow(clippy::too_many_arguments)]
     fn render_to_readback(
         &mut self,
         gpu: &GpuContext,
-        character: Option<&CharacterHandle>,
+        group: Option<&CharacterGroup>,
         motion: Option<&MotionPoolHandle>,
         clip_idx: u32,
         frame_f: f32,
         yaw_deg: f32,
         opacity: f32,
     ) {
-        if let (Some(ch), Some(vbuf)) = (character, self.vertex_buf.as_ref())
-            && self.cpu_verts.len() == ch.vertex_count
-        {
-            ch.evaluate_pose(motion, clip_idx, frame_f, &mut self.cpu_verts);
-            gpu.queue
-                .write_buffer(vbuf, 0, bytemuck::cast_slice(&self.cpu_verts));
-        }
-
         let aspect = self.width as f32 / self.height.max(1) as f32;
-        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 25.0);
+        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 35.0);
         let view = Mat4::look_at_rh(
-            Vec3::new(0.0, 0.02, 2.45),
+            Vec3::new(0.0, 0.04, self.camera_dist),
             Vec3::new(0.0, -0.02, 0.0),
             Vec3::Y,
         );
-        let model_rot = Mat4::from_rotation_y(yaw_deg.to_radians());
-        let mvp = proj * view * model_rot;
+        let global_rot = Mat4::from_rotation_y(yaw_deg.to_radians());
+        let clamped_opacity = opacity.clamp(0.1, 1.0);
 
-        let uniforms = Uniforms {
-            mvp: mvp.to_cols_array_2d(),
-            model_rot: model_rot.to_cols_array_2d(),
-            opacity_pad: [opacity.clamp(0.1, 1.0), 0.0, 0.0, 0.0],
-        };
-        gpu.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        if let Some(grp) = group {
+            for (gpu_actor, inst) in self.actors.iter_mut().zip(grp.actors.iter()) {
+                if gpu_actor.cpu_verts.len() == inst.handle.vertex_count {
+                    inst.handle
+                        .evaluate_pose(motion, clip_idx, frame_f, &mut gpu_actor.cpu_verts);
+                    gpu.queue.write_buffer(
+                        &gpu_actor.vertex_buf,
+                        0,
+                        bytemuck::cast_slice(&gpu_actor.cpu_verts),
+                    );
+                }
+
+                let local_rot = Mat4::from_rotation_y(gpu_actor.yaw_deg.to_radians());
+                let model = global_rot * Mat4::from_translation(gpu_actor.offset) * local_rot;
+                let model_rot = global_rot * local_rot;
+                let mvp = proj * view * model;
+
+                let uniforms = Uniforms {
+                    mvp: mvp.to_cols_array_2d(),
+                    model_rot: model_rot.to_cols_array_2d(),
+                    opacity_pad: [clamped_opacity, 0.0, 0.0, 0.0],
+                };
+                gpu.queue
+                    .write_buffer(&gpu_actor.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            }
+        }
 
         let mut encoder = gpu
             .device
@@ -490,14 +526,16 @@ impl DancerRenderer {
                 occlusion_query_set: None,
             });
 
-            if let Some(vbuf) = &self.vertex_buf {
+            if !self.actors.is_empty() {
                 rp.set_pipeline(&self.pipeline);
-                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                rp.set_vertex_buffer(0, vbuf.slice(..));
-                for sm in &self.submeshes {
-                    rp.set_bind_group(1, &sm.tex_bind_group, &[]);
-                    rp.set_index_buffer(sm.index_buf.slice(..), wgpu::IndexFormat::Uint16);
-                    rp.draw_indexed(0..sm.index_count, 0, 0..1);
+                for actor in &self.actors {
+                    rp.set_bind_group(0, &actor.uniform_bind_group, &[]);
+                    rp.set_vertex_buffer(0, actor.vertex_buf.slice(..));
+                    for sm in &actor.submeshes {
+                        rp.set_bind_group(1, &sm.tex_bind_group, &[]);
+                        rp.set_index_buffer(sm.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                        rp.draw_indexed(0..sm.index_count, 0, 0..1);
+                    }
                 }
             }
         }
@@ -532,11 +570,11 @@ impl DancerRenderer {
     pub fn render_to_rgba_vec(
         &mut self,
         gpu: &GpuContext,
-        character: &CharacterHandle,
+        group: &CharacterGroup,
         motion: Option<&MotionPoolHandle>,
         frame_f: f32,
     ) -> Vec<u8> {
-        self.render_to_readback(gpu, Some(character), motion, 0, frame_f, 0.0, 1.0);
+        self.render_to_readback(gpu, Some(group), motion, 0, frame_f, 0.0, 1.0);
         let slice = self.readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -655,7 +693,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn gpu_render_character_visible_with_transparent_bg() {
+    fn gpu_render_single_and_cfg_group_with_transparent_bg() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -666,24 +704,47 @@ mod tests {
             .join("BoA_Black.dcz");
         let dmp = root.join("Motions").join("073.dmp");
         if !boa.exists() || !dmp.exists() {
-            // 无本地可选资产包时优雅跳过 GPU 渲染集成测试
             return;
         }
 
         let gpu = GpuContext::new().expect("初始化 DX12 GPU 失败");
-        let ch = CharacterHandle::load_file(&boa).expect("加载测试角色失败");
         let pool = MotionPoolHandle::load_file(&dmp).expect("加载测试动作失败");
 
+        // 1. 单人 .dcz 渲染验证
+        let single = CharacterGroup::load(&boa).expect("加载 BoA_Black.dcz 失败");
         let mut ren = DancerRenderer::new_headless(&gpu, 300, 420).expect("创建离屏渲染器失败");
-        ren.upload_character(&gpu, &ch);
-        let rgba = ren.render_to_rgba_vec(&gpu, &ch, Some(&pool), 24.0);
-
-        // 左上角背景像素必须保持完全透明（alpha == 0）
+        ren.upload_group(&gpu, &single);
+        let rgba = ren.render_to_rgba_vec(&gpu, &single, Some(&pool), 24.0);
         assert_eq!(rgba[3], 0, "背景透明区域 Alpha 必须为 0");
-
-        // 统计有效不透明角色像素，确保模型完整位于视口内
         let opaque_px = rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
-        eprintln!("离屏 DX12 渲染可见像素: {opaque_px} / {}", 300 * 420);
-        assert!(opaque_px > 5000, "角色可见像素过少: {opaque_px}");
+        assert!(opaque_px > 5000, "单人可见像素过少: {opaque_px}");
+
+        // 2. .cfg 组合（组合.cfg -> red-zela + aa1.cfg -> 3 人精灵群舞）离屏渲染验证
+        let zuhe = root.join("Characters").join("组合").join("组合.cfg");
+        if zuhe.exists() {
+            let grp = CharacterGroup::load(&zuhe).expect("加载 组合.cfg 失败");
+            ren.upload_group(&gpu, &grp);
+            let rgba_z = ren.render_to_rgba_vec(&gpu, &grp, Some(&pool), 24.0);
+            assert_eq!(rgba_z[3], 0);
+            let px_z = rgba_z.chunks_exact(4).filter(|p| p[3] > 200).count();
+            eprintln!("离屏 DX12 渲染 组合.cfg 可见像素: {px_z}");
+            assert!(
+                px_z > 5000,
+                "组合.cfg 应渲染完整主角人偶，实际仅 {px_z} 像素"
+            );
+        }
+
+        let aa1 = root.join("Characters").join("aa1").join("aa1.cfg");
+        if aa1.exists() {
+            let grp = CharacterGroup::load(&aa1).expect("加载 aa1.cfg 失败");
+            let w = (300.0 * grp.width_ratio).round() as u32;
+            ren.resize(&gpu, w, 420);
+            ren.upload_group(&gpu, &grp);
+            let rgba_a = ren.render_to_rgba_vec(&gpu, &grp, Some(&pool), 24.0);
+            assert_eq!(rgba_a[3], 0);
+            let px_a = rgba_a.chunks_exact(4).filter(|p| p[3] > 200).count();
+            eprintln!("离屏 DX12 渲染 aa1.cfg (3 人群舞, {w}x420) 可见像素: {px_a}");
+            assert!(px_a > 10000, "3 人群舞可见像素过少: {px_a}");
+        }
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "xiaoru-desktop-dynamic-tools"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
-description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 桌面壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
+description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 多屏壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
 
 [dependencies]
 # GPU 离屏渲染与窗口事件循环
@@ -17,8 +17,8 @@ tray-icon = "0.20"
 rfd = "0.15"
 # WASAPI 音频播放与多格式解码
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-vorbis", "symphonia-aac"] }
-# 壁纸与模型贴图解码
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tga", "webp"] }
+# 壁纸与模型贴图解码（含 GIF 动图帧支持）
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tga", "webp", "gif", "tiff"] }
 # 3D 矩阵数学、零拷贝字节转换与阻塞执行器
 glam = "0.29"
 bytemuck = { version = "1.21", features = ["derive"] }
@@ -35,12 +35,16 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
-    "Win32_System_Registry",
+    "Win32_System_Com",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ]
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

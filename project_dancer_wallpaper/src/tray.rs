@@ -113,7 +113,8 @@ impl TrayController {
             None,
         );
 
-        let item_char = MenuItem::with_id(id_char.clone(), "导入人偶 (.dcz/.dco)...", true, None);
+        let item_char =
+            MenuItem::with_id(id_char.clone(), "导入人偶/组合 (.dcz/.cfg)...", true, None);
         let item_mot = MenuItem::with_id(id_mot.clone(), "导入单段动作 (.dmp)...", true, None);
         let item_asset_dir =
             MenuItem::with_id(id_asset_dir.clone(), "关联人偶/舞曲资产目录...", true, None);

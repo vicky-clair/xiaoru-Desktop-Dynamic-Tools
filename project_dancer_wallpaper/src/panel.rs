@@ -1,31 +1,36 @@
-//! Bing Wallpaper 风格紧凑系统托盘控制面板（`egui` + `wgpu`）。
-//! 分为三大功能卡片：
-//! 1. 壁纸与海量图库轮播（缩略图预览、上下张/随机、轮播间隔、5 种适配模式、图源管理）；
-//! 2. 舞曲音乐与整曲编舞（`.dsq` 搜索切歌、外部导入、本地音乐覆盖、自动连播、音量/静音与进度条）；
-//! 3. 桌面 3D 人偶与单段动作（显示/暂停/穿透/置顶、人偶与单段动作筛选、缩放/透明度/旋转/帧率节能）。
+//! 精简三标签页系统托盘控制面板（`egui` + `wgpu`）。
+//! - 原生支持 **简体中文 / English / 日本語** 实时切换（自动加载微软雅黑 + 日文 Yu Gothic 回退字体）；
+//! - 原生支持 **深色 (黑) / 浅色 (白)** 主题实时切换；
+//! - 已移除壁纸大图预览解码以大幅降低内存占用，界面按「壁纸」「人偶与音乐」「设置」三页精简排布。
 
-use crate::dcomp::trim_working_set;
+use crate::i18n::{Tr, UiLang, UiTheme, tr};
 use crate::renderer::GpuContext;
 use crate::state::{AppConfig, AssetCatalog};
-use crate::wallpaper::WallpaperFit;
-use std::path::{Path, PathBuf};
+use crate::wallpaper::{MonitorWallpaperMode, WallpaperFit};
+use std::path::PathBuf;
 use std::sync::Arc;
 use winit::event::WindowEvent;
 use winit::window::Window;
+
+/// 面板顶部三大精简标签页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PanelTab {
+    #[default]
+    Dancer,
+    Wallpaper,
+    Settings,
+}
 
 /// 单帧 UI 渲染期间收集的用户交互动作，交由主应用层统一执行。
 #[derive(Debug, Default)]
 pub struct PanelActions {
     pub close_panel: bool,
-    pub import_wallpaper_files: bool,
     pub import_wallpaper_folder: bool,
-    pub clear_wallpaper_sources: bool,
     pub remove_wallpaper_folder: Option<usize>,
     pub refresh_wallpaper_library: bool,
     pub wp_prev: bool,
     pub wp_next: bool,
     pub wp_random: bool,
-    pub apply_wallpaper_path: Option<PathBuf>,
     pub wallpaper_fit_changed: bool,
     pub slideshow_changed: bool,
     pub import_character: bool,
@@ -42,7 +47,8 @@ pub struct PanelActions {
     pub import_asset_folder: bool,
     pub remove_asset_folder: Option<usize>,
     pub refresh_asset_catalog: bool,
-    pub clip_changed: bool,
+    pub dancer_monitor_changed: bool,
+    pub theme_changed: bool,
     pub style_changed: bool,
     pub scale_changed: bool,
     pub center_dancer: bool,
@@ -50,9 +56,8 @@ pub struct PanelActions {
     pub quit_app: bool,
 }
 
-/// 控制面板顶部与卡片展示所需的只读运行状态遥测快照。
+/// 控制面板展示所需的只读运行状态遥测快照。
 pub struct PanelTelemetry {
-    pub clip_count: u32,
     pub mem_mb: f32,
     pub effective_fps: f32,
     pub auto_paused: bool,
@@ -64,9 +69,10 @@ pub struct PanelTelemetry {
     pub audio_pos_secs: f32,
     pub audio_dur_secs: Option<f32>,
     pub in_sequence_mode: bool,
+    pub monitor_labels: Vec<String>,
 }
 
-/// 系统托盘弹出控制面板实例（持有独立的 `wgpu::Surface` 与 `egui` 上下文）。
+/// 系统托盘弹出控制面板实例。
 pub struct TrayPanel {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -74,8 +80,8 @@ pub struct TrayPanel {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    wp_preview_path: Option<PathBuf>,
-    wp_preview_tex: Option<egui::TextureHandle>,
+    active_tab: PanelTab,
+    applied_theme: Option<UiTheme>,
     char_filter: String,
     motion_filter: String,
     seq_filter: String,
@@ -83,17 +89,16 @@ pub struct TrayPanel {
 }
 
 const INTERVAL_PRESETS: &[(u64, &str)] = &[
-    (15, "15秒"),
-    (30, "30秒"),
-    (60, "1分"),
-    (300, "5分"),
-    (900, "15分"),
-    (1800, "30分"),
-    (3600, "1小时"),
+    (30, "30s"),
+    (60, "1m"),
+    (300, "5m"),
+    (900, "15m"),
+    (1800, "30m"),
+    (3600, "1h"),
 ];
 
 impl TrayPanel {
-    pub fn new(gpu: &GpuContext, window: Arc<Window>) -> Result<Self, String> {
+    pub fn new(gpu: &GpuContext, window: Arc<Window>, theme: UiTheme) -> Result<Self, String> {
         let size = window.inner_size();
         let surface = gpu
             .instance
@@ -121,8 +126,8 @@ impl TrayPanel {
         surface.configure(&gpu.device, &config);
 
         let egui_ctx = egui::Context::default();
-        configure_chinese_fonts(&egui_ctx);
-        configure_bing_dark_theme(&egui_ctx);
+        configure_cjk_fonts(&egui_ctx);
+        apply_egui_theme(&egui_ctx, theme);
 
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -141,8 +146,8 @@ impl TrayPanel {
             egui_ctx,
             egui_state,
             egui_renderer,
-            wp_preview_path: None,
-            wp_preview_tex: None,
+            active_tab: PanelTab::Dancer,
+            applied_theme: Some(theme),
             char_filter: String::new(),
             motion_filter: String::new(),
             seq_filter: String::new(),
@@ -167,34 +172,6 @@ impl TrayPanel {
             .consumed
     }
 
-    /// 按需生成当前壁纸的 420×236 缩略图纹理；解码完毕立即释放原图并回收工作集内存，
-    /// 防止浏览 8K/12K 高分辨率壁纸时进程内存虚高。
-    fn ensure_wallpaper_preview(&mut self, path: Option<&Path>) {
-        let Some(p) = path else {
-            self.wp_preview_path = None;
-            self.wp_preview_tex = None;
-            return;
-        };
-        if self.wp_preview_path.as_deref() == Some(p) {
-            return;
-        }
-        self.wp_preview_path = Some(p.to_path_buf());
-        self.wp_preview_tex = None;
-
-        if let Ok(img) = image::open(p) {
-            let thumb = img.thumbnail(420, 236).to_rgba8();
-            drop(img);
-            let (w, h) = thumb.dimensions();
-            let color_img =
-                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], thumb.as_raw());
-            let handle =
-                self.egui_ctx
-                    .load_texture("wp_preview", color_img, egui::TextureOptions::LINEAR);
-            self.wp_preview_tex = Some(handle);
-            trim_working_set();
-        }
-    }
-
     pub fn render(
         &mut self,
         gpu: &GpuContext,
@@ -202,789 +179,110 @@ impl TrayPanel {
         catalog: &AssetCatalog,
         tel: &PanelTelemetry,
     ) -> PanelActions {
-        self.ensure_wallpaper_preview(cfg.current_wallpaper.as_deref());
+        if self.applied_theme != Some(cfg.ui_theme) {
+            apply_egui_theme(&self.egui_ctx, cfg.ui_theme);
+            self.applied_theme = Some(cfg.ui_theme);
+        }
 
         let mut actions = PanelActions::default();
         let raw_input = self.egui_state.take_egui_input(&self.window);
-        let wp_tex = self.wp_preview_tex.clone();
         let toast = self.status_toast.clone();
+        let lang = cfg.ui_lang;
+        let t = tr(lang);
+        let pal = Palette::for_theme(cfg.ui_theme);
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(24, 26, 32))
+                        .fill(pal.bg)
                         .inner_margin(egui::Margin::same(12)),
                 )
                 .show(ctx, |ui| {
-                    // ================= 顶部标题栏与运行状态 =================
+                    // ================= 顶部标题栏 =================
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Xiaoru Dynamic Tools")
                                 .size(15.0)
                                 .strong()
-                                .color(egui::Color32::from_rgb(240, 245, 255)),
+                                .color(pal.title),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("缩回托盘")
-                                .on_hover_text("隐藏面板到托盘 (单击/双击托盘随时打开)")
-                                .clicked()
-                            {
+                            if ui.small_button(t.hide_to_tray).clicked() {
                                 actions.close_panel = true;
                             }
                         });
                     });
                     ui.label(
                         egui::RichText::new(format!(
-                            "Xiaoru Desktop Dynamic Tools · {:.0} MB · {:.0} FPS{}",
+                            "{:.0} MB · {:.0} FPS{}",
                             tel.mem_mb,
                             tel.effective_fps,
-                            if tel.auto_paused { " (全屏节能暂停)" } else { "" }
+                            if tel.auto_paused {
+                                t.auto_paused_tag
+                            } else {
+                                ""
+                            }
                         ))
                         .size(10.5)
-                        .color(egui::Color32::from_rgb(138, 154, 178)),
+                        .color(pal.muted),
                     );
 
-                    // 顶部常驻状态提示条（不随滚动条隐藏，确保导入/切换结果第一时间可见）
+                    // 顶部常驻状态提示条（不随滚动隐藏）
                     if let Some(msg) = &toast {
                         ui.add_space(4.0);
                         egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(26, 46, 40))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 118, 92)))
+                            .fill(pal.toast_bg)
+                            .stroke(egui::Stroke::new(1.0, pal.toast_border))
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 4))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(150, 236, 188)),
-                                );
+                                ui.label(egui::RichText::new(msg).size(11.0).color(pal.toast_fg));
                             });
                     }
 
                     ui.add_space(6.0);
 
+                    // ================= 三大精简标签页导航 =================
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [
+                            (PanelTab::Dancer, t.tab_dancer),
+                            (PanelTab::Wallpaper, t.tab_wallpaper),
+                            (PanelTab::Settings, t.tab_settings),
+                        ] {
+                            let sel = self.active_tab == tab;
+                            if ui.selectable_label(sel, label).clicked() {
+                                self.active_tab = tab;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // ================= CARD 1: WALLPAPER & SLIDESHOW =================
-                            card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("壁纸与海量图库轮播")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(112, 206, 255)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("添加文件夹")
-                                                            .color(egui::Color32::WHITE)
-                                                            .size(11.5),
-                                                    )
-                                                    .fill(egui::Color32::from_rgb(0, 120, 212))
-                                                    .corner_radius(6.0),
-                                                )
-                                                .on_hover_text("递归扫描整个文件夹内所有图片(支持数万张)")
-                                                .clicked()
-                                            {
-                                                actions.import_wallpaper_folder = true;
-                                            }
-                                            if ui
-                                                .small_button("导入多图")
-                                                .on_hover_text("选择一张或多张壁纸图片")
-                                                .clicked()
-                                            {
-                                                actions.import_wallpaper_files = true;
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(6.0);
-
-                                let avail_w = ui.available_width();
-                                let preview_h = (avail_w * 9.0 / 16.0).min(126.0);
-                                let (rect, _resp) = ui.allocate_exact_size(
-                                    egui::vec2(avail_w, preview_h),
-                                    egui::Sense::hover(),
+                        .show(ui, |ui| match self.active_tab {
+                            PanelTab::Wallpaper => {
+                                render_wallpaper_tab(ui, cfg, tel, t, &pal, &mut actions);
+                            }
+                            PanelTab::Dancer => {
+                                render_dancer_tab(
+                                    ui,
+                                    cfg,
+                                    catalog,
+                                    tel,
+                                    t,
+                                    &pal,
+                                    &mut self.seq_filter,
+                                    &mut self.char_filter,
+                                    &mut self.motion_filter,
+                                    &mut actions,
                                 );
-                                ui.painter().rect_filled(
-                                    rect,
-                                    8.0,
-                                    egui::Color32::from_rgb(16, 18, 22),
-                                );
-                                if let Some(tex) = &wp_tex {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::WHITE,
-                                    );
-                                } else {
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        "点击右上角「添加文件夹」或「导入多图」",
-                                        egui::FontId::proportional(12.0),
-                                        egui::Color32::from_rgb(130, 140, 155),
-                                    );
-                                }
-
-                                ui.add_space(5.0);
-
-                                ui.horizontal(|ui| {
-                                    let has_list = tel.playlist_total > 0;
-                                    if ui
-                                        .add_enabled(has_list, egui::Button::new("◀ 上一张").small())
-                                        .clicked()
-                                    {
-                                        actions.wp_prev = true;
-                                    }
-                                    if ui
-                                        .add_enabled(has_list, egui::Button::new("下一张 ▶").small())
-                                        .clicked()
-                                    {
-                                        actions.wp_next = true;
-                                    }
-                                    if ui
-                                        .add_enabled(has_list, egui::Button::new("随机").small())
-                                        .clicked()
-                                    {
-                                        actions.wp_random = true;
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let badge = if tel.scanning_wallpapers {
-                                                "扫描图库中...".to_string()
-                                            } else if tel.playlist_total > 0 {
-                                                format!(
-                                                    "{} / {} 张",
-                                                    tel.playlist_pos, tel.playlist_total
-                                                )
-                                            } else {
-                                                "图库 0 张".to_string()
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(badge)
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_rgb(160, 195, 230)),
-                                            );
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .checkbox(&mut cfg.slideshow_enabled, "开启自动轮播")
-                                        .changed()
-                                    {
-                                        actions.slideshow_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                    if ui
-                                        .checkbox(&mut cfg.slideshow_shuffle, "随机顺序")
-                                        .changed()
-                                    {
-                                        actions.slideshow_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                    if let Some(secs) = tel.next_slide_secs {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "下次 {:02}:{:02}",
-                                                        secs / 60,
-                                                        secs % 60
-                                                    ))
-                                                    .size(10.5)
-                                                    .color(egui::Color32::from_rgb(135, 190, 165)),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("间隔:")
-                                            .size(11.5)
-                                            .color(egui::Color32::from_rgb(165, 175, 190)),
-                                    );
-                                    for &(secs, lbl) in INTERVAL_PRESETS {
-                                        let sel = cfg.slideshow_interval_secs == secs;
-                                        if ui.selectable_label(sel, lbl).clicked() && !sel {
-                                            cfg.slideshow_interval_secs = secs;
-                                            actions.slideshow_changed = true;
-                                            actions.config_dirty = true;
-                                        }
-                                    }
-                                });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("适配:")
-                                            .size(11.5)
-                                            .color(egui::Color32::from_rgb(165, 175, 190)),
-                                    );
-                                    for fit in WallpaperFit::ALL {
-                                        let sel = cfg.wallpaper_fit == fit;
-                                        if ui.selectable_label(sel, fit.label()).clicked() && !sel {
-                                            cfg.wallpaper_fit = fit;
-                                            actions.wallpaper_fit_changed = true;
-                                            actions.config_dirty = true;
-                                        }
-                                    }
-                                });
-
-                                if !cfg.wallpaper_folders.is_empty()
-                                    || !cfg.wallpaper_files.is_empty()
-                                {
-                                    ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "图源：{} 目录 / {} 单图",
-                                                cfg.wallpaper_folders.len(),
-                                                cfg.wallpaper_files.len()
-                                            ))
-                                            .size(11.0)
-                                            .color(egui::Color32::from_rgb(150, 160, 175)),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("清空").clicked() {
-                                                    actions.clear_wallpaper_sources = true;
-                                                }
-                                                if ui.small_button("刷新").clicked() {
-                                                    actions.refresh_wallpaper_library = true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                    for (i, dir) in cfg.wallpaper_folders.iter().enumerate() {
-                                        let short = dir
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("文件夹");
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!("目录: {short}"))
-                                                    .size(10.5)
-                                                    .color(egui::Color32::from_rgb(145, 170, 195)),
-                                            )
-                                            .on_hover_text(dir.to_string_lossy());
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("×").clicked() {
-                                                        actions.remove_wallpaper_folder = Some(i);
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                }
-
-                                if cfg.wallpaper_history.len() > 1 {
-                                    ui.add_space(3.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("最近:")
-                                                .size(10.5)
-                                                .color(egui::Color32::from_rgb(140, 150, 165)),
-                                        );
-                                        for p in cfg.wallpaper_history.iter().take(4) {
-                                            let short = p
-                                                .file_stem()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("壁纸");
-                                            let label: String = short.chars().take(10).collect();
-                                            if ui
-                                                .small_button(label)
-                                                .on_hover_text(p.to_string_lossy())
-                                                .clicked()
-                                            {
-                                                actions.apply_wallpaper_path = Some(p.clone());
-                                            }
-                                        }
-                                    });
-                                }
-                            });
-
-                            ui.add_space(8.0);
-
-                            // ================= CARD 2: MUSIC & DSQ CHOREOGRAPHY =================
-                            card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("舞曲音乐与整曲编舞 (.dsq)")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(255, 188, 120)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("导入本地音乐")
-                                                .on_hover_text("选择本地 MP3/WAV/FLAC/OGG/EMP 歌曲")
-                                                .clicked()
-                                            {
-                                                actions.import_custom_music = true;
-                                            }
-                                            if tel.active_track_name.is_some()
-                                                && ui.small_button("停止").clicked()
-                                            {
-                                                actions.stop_music = true;
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(5.0);
-
-                                // .dsq Dance Sequence selector (syncs music + choreography!)
-                                ui.horizontal(|ui| {
-                                    ui.label("舞曲:");
-                                    let cur_seq = if tel.in_sequence_mode {
-                                        cfg.selected_sequence
-                                            .as_ref()
-                                            .and_then(|p| p.file_stem())
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("未选择")
-                                    } else {
-                                        "单段自由动作模式"
-                                    };
-                                    egui::ComboBox::from_id_salt("seq_combo")
-                                        .selected_text(cur_seq)
-                                        .width(160.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.seq_filter)
-                                                    .hint_text("搜索舞曲名称..."),
-                                            );
-                                            let flt = self.seq_filter.to_ascii_lowercase();
-                                            for entry in &catalog.sequences {
-                                                if !flt.is_empty()
-                                                    && !entry
-                                                        .name
-                                                        .to_ascii_lowercase()
-                                                        .contains(&flt)
-                                                {
-                                                    continue;
-                                                }
-                                                let sel = tel.in_sequence_mode
-                                                    && cfg.selected_sequence.as_ref()
-                                                        == Some(&entry.path);
-                                                if ui.selectable_label(sel, &entry.name).clicked() {
-                                                    actions.select_sequence =
-                                                        Some(entry.path.clone());
-                                                }
-                                            }
-                                        });
-                                    if ui.button("导入 .dsq").clicked() {
-                                        actions.import_sequence = true;
-                                    }
-                                });
-
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let has_seqs = !catalog.sequences.is_empty();
-                                    if ui
-                                        .add_enabled(has_seqs, egui::Button::new("◀ 上一曲").small())
-                                        .clicked()
-                                    {
-                                        actions.seq_prev = true;
-                                    }
-                                    if ui
-                                        .add_enabled(has_seqs, egui::Button::new("下一曲 ▶").small())
-                                        .clicked()
-                                    {
-                                        actions.seq_next = true;
-                                    }
-                                    if ui
-                                        .checkbox(&mut cfg.music_auto_next, "自动连播")
-                                        .changed()
-                                    {
-                                        actions.config_dirty = true;
-                                    }
-                                    if ui.checkbox(&mut cfg.music_muted, "静音").changed() {
-                                        actions.audio_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                });
-
-                                ui.add_space(3.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut cfg.music_volume, 0.0..=1.0)
-                                            .text("音量")
-                                            .custom_formatter(|v, _| {
-                                                format!("{}%", (v * 100.0).round() as i32)
-                                            }),
-                                    )
-                                    .changed()
-                                {
-                                    actions.audio_changed = true;
-                                    actions.config_dirty = true;
-                                }
-
-                                // Live track & playback progress bar
-                                if let Some(track) = &tel.active_track_name {
-                                    let pos = tel.audio_pos_secs as u32;
-                                    let dur_text = if let Some(d) = tel.audio_dur_secs {
-                                        let ds = d as u32;
-                                        format!(
-                                            "{:02}:{:02} / {:02}:{:02}",
-                                            pos / 60,
-                                            pos % 60,
-                                            ds / 60,
-                                            ds % 60
-                                        )
-                                    } else {
-                                        format!("{:02}:{:02}", pos / 60, pos % 60)
-                                    };
-                                    ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("正在播放: {track}"))
-                                                .size(11.0)
-                                                .color(egui::Color32::from_rgb(240, 210, 165)),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(dur_text)
-                                                        .size(10.5)
-                                                        .color(egui::Color32::from_rgb(
-                                                            160, 175, 195,
-                                                        )),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if let Some(d) = tel.audio_dur_secs
-                                        && d > 0.5
-                                    {
-                                        let frac = (tel.audio_pos_secs / d).clamp(0.0, 1.0);
-                                        ui.add(
-                                            egui::ProgressBar::new(frac).desired_height(4.0),
-                                        );
-                                    }
-                                }
-                            });
-
-                            ui.add_space(8.0);
-
-                            // ================= CARD 3: DESKTOP DANCER =================
-                            card_frame().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("桌面 3D 人偶与单段动作")
-                                            .size(13.5)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(130, 224, 190)),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .small_button("关联资产目录")
-                                                .on_hover_text("选择 importable_assets 目录一键索引全部人偶、舞曲和动作")
-                                                .clicked()
-                                            {
-                                                actions.import_asset_folder = true;
-                                            }
-                                            if ui
-                                                .small_button("居中人偶")
-                                                .on_hover_text("把桌面人偶移到主屏幕正中央")
-                                                .clicked()
-                                            {
-                                                actions.center_dancer = true;
-                                            }
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(5.0);
-
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.checkbox(&mut cfg.dancer_visible, "显示人偶").changed() {
-                                        actions.style_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                    if ui.checkbox(&mut cfg.dancer_paused, "暂停").changed() {
-                                        actions.audio_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                    if ui.checkbox(&mut cfg.click_through, "鼠标穿透").changed() {
-                                        actions.style_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                    if ui.checkbox(&mut cfg.always_on_top, "置顶").changed() {
-                                        actions.style_changed = true;
-                                        actions.config_dirty = true;
-                                    }
-                                });
-
-                                ui.add_space(5.0);
-
-                                ui.horizontal(|ui| {
-                                    ui.label("人偶:");
-                                    let cur_char = cfg
-                                        .selected_character
-                                        .as_ref()
-                                        .and_then(|p| p.file_stem())
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("点击右侧导入人偶");
-                                    egui::ComboBox::from_id_salt("char_combo")
-                                        .selected_text(cur_char)
-                                        .width(155.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.char_filter)
-                                                    .hint_text("筛选人偶名..."),
-                                            );
-                                            let flt = self.char_filter.to_ascii_lowercase();
-                                            for entry in &catalog.characters {
-                                                if !flt.is_empty()
-                                                    && !entry
-                                                        .name
-                                                        .to_ascii_lowercase()
-                                                        .contains(&flt)
-                                                {
-                                                    continue;
-                                                }
-                                                let sel = cfg.selected_character.as_ref()
-                                                    == Some(&entry.path);
-                                                if ui.selectable_label(sel, &entry.name).clicked() {
-                                                    actions.select_character =
-                                                        Some(entry.path.clone());
-                                                }
-                                            }
-                                        });
-                                    if ui.button("导入 .dcz").clicked() {
-                                        actions.import_character = true;
-                                    }
-                                });
-
-                                ui.add_space(4.0);
-
-                                ui.horizontal(|ui| {
-                                    ui.label("单动:");
-                                    let cur_mot = if tel.in_sequence_mode {
-                                        "跟随 .dsq 舞曲编排"
-                                    } else {
-                                        cfg.selected_motion
-                                            .as_ref()
-                                            .and_then(|p| p.file_stem())
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("静止姿态")
-                                    };
-                                    egui::ComboBox::from_id_salt("motion_combo")
-                                        .selected_text(cur_mot)
-                                        .width(155.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.motion_filter)
-                                                    .hint_text("筛选动作库..."),
-                                            );
-                                            let flt = self.motion_filter.to_ascii_lowercase();
-                                            for entry in &catalog.motions {
-                                                if !flt.is_empty()
-                                                    && !entry
-                                                        .name
-                                                        .to_ascii_lowercase()
-                                                        .contains(&flt)
-                                                {
-                                                    continue;
-                                                }
-                                                let sel = !tel.in_sequence_mode
-                                                    && cfg.selected_motion.as_ref()
-                                                        == Some(&entry.path);
-                                                if ui.selectable_label(sel, &entry.name).clicked() {
-                                                    actions.select_motion =
-                                                        Some(entry.path.clone());
-                                                }
-                                            }
-                                        });
-                                    if ui.button("导入 .dmp").clicked() {
-                                        actions.import_motion = true;
-                                    }
-                                });
-
-                                if !tel.in_sequence_mode && tel.clip_count > 1 {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("动作段 (共 {} 段):", tel.clip_count));
-                                        if ui
-                                            .add(egui::Slider::new(
-                                                &mut cfg.selected_clip_idx,
-                                                0..=(tel.clip_count - 1),
-                                            ))
-                                            .changed()
-                                        {
-                                            actions.clip_changed = true;
-                                            actions.config_dirty = true;
-                                        }
-                                    });
-                                }
-
-                                ui.add_space(5.0);
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut cfg.dancer_scale, 0.5..=2.0)
-                                            .text("缩放"),
-                                    )
-                                    .changed()
-                                {
-                                    actions.scale_changed = true;
-                                    actions.config_dirty = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut cfg.dancer_opacity, 0.25..=1.0)
-                                            .text("透明度"),
-                                    )
-                                    .changed()
-                                {
-                                    actions.config_dirty = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut cfg.dancer_yaw_deg, -180.0..=180.0)
-                                            .text("旋转角度"),
-                                    )
-                                    .changed()
-                                {
-                                    actions.config_dirty = true;
-                                }
-                                if !tel.in_sequence_mode
-                                    && ui
-                                        .add(
-                                            egui::Slider::new(&mut cfg.speed_multiplier, 0.25..=2.0)
-                                                .text("舞速倍率"),
-                                        )
-                                        .changed()
-                                {
-                                    actions.config_dirty = true;
-                                }
-
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("节能帧率:");
-                                    for fps in [15u32, 30, 60] {
-                                        if ui
-                                            .selectable_label(
-                                                cfg.target_fps == fps,
-                                                format!("{fps} FPS"),
-                                            )
-                                            .clicked()
-                                        {
-                                            cfg.target_fps = fps;
-                                            actions.config_dirty = true;
-                                        }
-                                    }
-                                });
-                                if ui
-                                    .checkbox(
-                                        &mut cfg.auto_pause_fullscreen,
-                                        "全屏游戏/视频时自动暂停人偶与音乐",
-                                    )
-                                    .changed()
-                                {
-                                    actions.config_dirty = true;
-                                }
-
-                                // 资产目录索引状态与目录列表（清晰展示当前已关联目录与索引数量）
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let idx_text = if catalog.characters.is_empty()
-                                        && catalog.sequences.is_empty()
-                                        && catalog.motions.is_empty()
-                                    {
-                                        "未索引资产：请点击上方「关联资产目录」".to_string()
-                                    } else {
-                                        format!(
-                                            "资产库：{} 人偶 / {} 舞曲 / {} 动作 / {} 音频",
-                                            catalog.characters.len(),
-                                            catalog.sequences.len(),
-                                            catalog.motions.len(),
-                                            catalog.sounds.len()
-                                        )
-                                    };
-                                    let color = if catalog.characters.is_empty() {
-                                        egui::Color32::from_rgb(240, 185, 110)
-                                    } else {
-                                        egui::Color32::from_rgb(145, 180, 205)
-                                    };
-                                    ui.label(egui::RichText::new(idx_text).size(10.5).color(color));
-                                    if !cfg.asset_folders.is_empty() {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("刷新").clicked() {
-                                                    actions.refresh_asset_catalog = true;
-                                                }
-                                            },
-                                        );
-                                    }
-                                });
-                                for (i, dir) in cfg.asset_folders.iter().enumerate() {
-                                    let short = dir
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("资产目录");
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("资产目录: {short}"))
-                                                .size(10.5)
-                                                .color(egui::Color32::from_rgb(140, 175, 195)),
-                                        )
-                                        .on_hover_text(dir.to_string_lossy());
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("×").clicked() {
-                                                    actions.remove_asset_folder = Some(i);
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("左键拖动人偶 · 滚轮缩放 · 双击托盘设置")
-                                        .size(10.5)
-                                        .color(egui::Color32::from_rgb(120, 130, 145)),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("退出").clicked() {
-                                            actions.quit_app = true;
-                                        }
-                                    },
-                                );
-                            });
+                            }
+                            PanelTab::Settings => {
+                                render_settings_tab(ui, cfg, catalog, t, &pal, &mut actions);
+                            }
                         });
                 });
         });
@@ -1032,6 +330,22 @@ impl TrayPanel {
             &screen_desc,
         );
 
+        let clear = if cfg.ui_theme == UiTheme::Light {
+            wgpu::Color {
+                r: 0.96,
+                g: 0.97,
+                b: 0.98,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.094,
+                g: 0.102,
+                b: 0.125,
+                a: 1.0,
+            }
+        };
+
         {
             let rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("panel-pass"),
@@ -1039,12 +353,7 @@ impl TrayPanel {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.094,
-                            g: 0.102,
-                            b: 0.125,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1068,18 +377,698 @@ impl TrayPanel {
     }
 }
 
-/// 统一深色圆角卡片容器样式。
-fn card_frame() -> egui::Frame {
+/// 壁纸与多显示器轮播页（无预览图，轻量极速）。
+fn render_wallpaper_tab(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    tel: &PanelTelemetry,
+    t: &Tr,
+    pal: &Palette,
+    actions: &mut PanelActions,
+) {
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t.wp_title)
+                    .size(13.5)
+                    .strong()
+                    .color(pal.accent_blue),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(t.wp_add_folder)
+                                .color(egui::Color32::WHITE)
+                                .size(11.5),
+                        )
+                        .fill(egui::Color32::from_rgb(0, 120, 212))
+                        .corner_radius(6.0),
+                    )
+                    .clicked()
+                {
+                    actions.import_wallpaper_folder = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // 上一张 / 下一张 / 随机 + 计数
+        ui.horizontal(|ui| {
+            let has_list = tel.playlist_total > 0;
+            if ui
+                .add_enabled(has_list, egui::Button::new(t.wp_prev).small())
+                .clicked()
+            {
+                actions.wp_prev = true;
+            }
+            if ui
+                .add_enabled(has_list, egui::Button::new(t.wp_next).small())
+                .clicked()
+            {
+                actions.wp_next = true;
+            }
+            if ui
+                .add_enabled(has_list, egui::Button::new(t.wp_random).small())
+                .clicked()
+            {
+                actions.wp_random = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let badge = if tel.scanning_wallpapers {
+                    t.wp_scanning.to_string()
+                } else if tel.playlist_total > 0 {
+                    format!(
+                        "{} / {} ({}{}{})",
+                        tel.playlist_pos,
+                        tel.playlist_total,
+                        t.wp_count_fmt_prefix,
+                        tel.playlist_total,
+                        t.wp_count_fmt_suffix
+                    )
+                } else {
+                    format!("{}0{}", t.wp_count_fmt_prefix, t.wp_count_fmt_suffix)
+                };
+                ui.label(egui::RichText::new(badge).size(11.0).color(pal.muted));
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut cfg.slideshow_enabled, t.wp_auto_slide)
+                .changed()
+            {
+                actions.slideshow_changed = true;
+                actions.config_dirty = true;
+            }
+            if ui
+                .checkbox(&mut cfg.slideshow_shuffle, t.wp_shuffle)
+                .changed()
+            {
+                actions.slideshow_changed = true;
+                actions.config_dirty = true;
+            }
+            if let Some(secs) = tel.next_slide_secs {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {:02}:{:02}",
+                            t.wp_next_in,
+                            secs / 60,
+                            secs % 60
+                        ))
+                        .size(10.5)
+                        .color(pal.accent_green),
+                    );
+                });
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(t.wp_interval)
+                    .size(11.5)
+                    .color(pal.muted),
+            );
+            for &(secs, lbl) in INTERVAL_PRESETS {
+                let sel = cfg.slideshow_interval_secs == secs;
+                if ui.selectable_label(sel, lbl).clicked() && !sel {
+                    cfg.slideshow_interval_secs = secs;
+                    actions.slideshow_changed = true;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(t.wp_fit).size(11.5).color(pal.muted));
+            for fit in WallpaperFit::ALL {
+                let sel = cfg.wallpaper_fit == fit;
+                if ui.selectable_label(sel, fit.label(cfg.ui_lang)).clicked() && !sel {
+                    cfg.wallpaper_fit = fit;
+                    actions.wallpaper_fit_changed = true;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(t.wp_monitor_mode)
+                    .size(11.5)
+                    .color(pal.muted),
+            );
+            for mode in MonitorWallpaperMode::ALL {
+                let sel = cfg.wallpaper_monitor_mode == mode;
+                if ui.selectable_label(sel, mode.label(cfg.ui_lang)).clicked() && !sel {
+                    cfg.wallpaper_monitor_mode = mode;
+                    actions.wallpaper_fit_changed = true;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        if cfg.wallpaper_folders.is_empty() {
+            ui.label(
+                egui::RichText::new(t.wp_empty_hint)
+                    .size(11.0)
+                    .color(pal.muted),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} ({})",
+                        t.wp_folders_label,
+                        cfg.wallpaper_folders.len()
+                    ))
+                    .size(11.0)
+                    .color(pal.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t.wp_refresh).clicked() {
+                        actions.refresh_wallpaper_library = true;
+                    }
+                });
+            });
+            for (i, dir) in cfg.wallpaper_folders.iter().enumerate() {
+                let short = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Folder");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(short).size(11.0).color(pal.text))
+                        .on_hover_text(dir.to_string_lossy());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            actions.remove_wallpaper_folder = Some(i);
+                        }
+                    });
+                });
+            }
+        }
+    });
+}
+
+/// 人偶与音乐控制页（精简紧凑，涵盖 `.cfg` 组合、`.dsq` 连续播放、多屏选择与核心外观）。
+#[allow(clippy::too_many_arguments)]
+fn render_dancer_tab(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    catalog: &AssetCatalog,
+    tel: &PanelTelemetry,
+    t: &Tr,
+    pal: &Palette,
+    seq_filter: &mut String,
+    char_filter: &mut String,
+    motion_filter: &mut String,
+    actions: &mut PanelActions,
+) {
+    // 卡片 1：舞曲与连续音乐播放
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t.music_title)
+                    .size(13.0)
+                    .strong()
+                    .color(pal.accent_warm),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(t.import_music).clicked() {
+                    actions.import_custom_music = true;
+                }
+                if tel.active_track_name.is_some() && ui.small_button(t.stop_music).clicked() {
+                    actions.stop_music = true;
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(t.song_label);
+            let cur_seq = if tel.in_sequence_mode {
+                cfg.selected_sequence
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("-")
+            } else {
+                t.standalone_mode
+            };
+            egui::ComboBox::from_id_salt("seq_combo")
+                .selected_text(cur_seq)
+                .width(165.0)
+                .show_ui(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(seq_filter).hint_text(t.search_song_hint));
+                    let flt = seq_filter.to_ascii_lowercase();
+                    for entry in &catalog.sequences {
+                        if !flt.is_empty() && !entry.name.to_ascii_lowercase().contains(&flt) {
+                            continue;
+                        }
+                        let sel = tel.in_sequence_mode
+                            && cfg.selected_sequence.as_ref() == Some(&entry.path);
+                        if ui.selectable_label(sel, &entry.name).clicked() {
+                            actions.select_sequence = Some(entry.path.clone());
+                        }
+                    }
+                });
+            if ui.small_button(t.import_dsq).clicked() {
+                actions.import_sequence = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let can_step = !catalog.sequences.is_empty() || cfg.custom_music_path.is_some();
+            if ui
+                .add_enabled(can_step, egui::Button::new(t.prev_song).small())
+                .clicked()
+            {
+                actions.seq_prev = true;
+            }
+            if ui
+                .add_enabled(can_step, egui::Button::new(t.next_song).small())
+                .clicked()
+            {
+                actions.seq_next = true;
+            }
+            if ui.checkbox(&mut cfg.music_auto_next, t.auto_next).changed() {
+                actions.config_dirty = true;
+            }
+            if ui.checkbox(&mut cfg.music_muted, t.mute).changed() {
+                actions.audio_changed = true;
+                actions.config_dirty = true;
+            }
+        });
+
+        if ui
+            .add(
+                egui::Slider::new(&mut cfg.music_volume, 0.0..=1.0)
+                    .text(t.volume)
+                    .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
+            )
+            .changed()
+        {
+            actions.audio_changed = true;
+            actions.config_dirty = true;
+        }
+
+        if let Some(track) = &tel.active_track_name {
+            let pos = tel.audio_pos_secs as u32;
+            let dur_text = if let Some(d) = tel.audio_dur_secs {
+                let ds = d as u32;
+                format!(
+                    "{:02}:{:02} / {:02}:{:02}",
+                    pos / 60,
+                    pos % 60,
+                    ds / 60,
+                    ds % 60
+                )
+            } else {
+                format!("{:02}:{:02}", pos / 60, pos % 60)
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{}: {track}", t.now_playing))
+                        .size(10.5)
+                        .color(pal.accent_warm),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(dur_text).size(10.5).color(pal.muted));
+                });
+            });
+            if let Some(d) = tel.audio_dur_secs
+                && d > 0.5
+            {
+                let frac = (tel.audio_pos_secs / d).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).desired_height(4.0));
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // 卡片 2：3D 桌面人偶
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t.dancer_title)
+                    .size(13.0)
+                    .strong()
+                    .color(pal.accent_green),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(t.link_assets).clicked() {
+                    actions.import_asset_folder = true;
+                }
+                if ui.small_button(t.center_dancer).clicked() {
+                    actions.center_dancer = true;
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut cfg.dancer_visible, t.show_dancer)
+                .changed()
+            {
+                actions.style_changed = true;
+                actions.config_dirty = true;
+            }
+            if ui.checkbox(&mut cfg.dancer_paused, t.pause_all).changed() {
+                actions.audio_changed = true;
+                actions.config_dirty = true;
+            }
+            if ui
+                .checkbox(&mut cfg.click_through, t.click_through)
+                .changed()
+            {
+                actions.style_changed = true;
+                actions.config_dirty = true;
+            }
+            if ui
+                .checkbox(&mut cfg.always_on_top, t.always_on_top)
+                .changed()
+            {
+                actions.style_changed = true;
+                actions.config_dirty = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(t.character_label);
+            let cur_char = cfg
+                .selected_character
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("-");
+            egui::ComboBox::from_id_salt("char_combo")
+                .selected_text(cur_char)
+                .width(155.0)
+                .show_ui(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(char_filter).hint_text(t.search_char_hint));
+                    let flt = char_filter.to_ascii_lowercase();
+                    for entry in &catalog.characters {
+                        if !flt.is_empty() && !entry.name.to_ascii_lowercase().contains(&flt) {
+                            continue;
+                        }
+                        let sel = cfg.selected_character.as_ref() == Some(&entry.path);
+                        if ui.selectable_label(sel, &entry.name).clicked() {
+                            actions.select_character = Some(entry.path.clone());
+                        }
+                    }
+                });
+            if ui.small_button(t.import_char).clicked() {
+                actions.import_character = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(t.motion_label);
+            let cur_mot = if tel.in_sequence_mode {
+                t.follow_dsq
+            } else {
+                cfg.selected_motion
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("-")
+            };
+            egui::ComboBox::from_id_salt("motion_combo")
+                .selected_text(cur_mot)
+                .width(155.0)
+                .show_ui(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(motion_filter).hint_text(t.search_song_hint));
+                    let flt = motion_filter.to_ascii_lowercase();
+                    for entry in &catalog.motions {
+                        if !flt.is_empty() && !entry.name.to_ascii_lowercase().contains(&flt) {
+                            continue;
+                        }
+                        let sel = !tel.in_sequence_mode
+                            && cfg.selected_motion.as_ref() == Some(&entry.path);
+                        if ui.selectable_label(sel, &entry.name).clicked() {
+                            actions.select_motion = Some(entry.path.clone());
+                        }
+                    }
+                });
+            if ui.small_button(t.import_motion).clicked() {
+                actions.import_motion = true;
+            }
+        });
+
+        // 多显示器时显示人偶所在屏幕快捷切换
+        if tel.monitor_labels.len() > 1 {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(t.dancer_monitor)
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+                for (i, lbl) in tel.monitor_labels.iter().enumerate() {
+                    let sel = cfg.dancer_monitor_idx == i;
+                    if ui.selectable_label(sel, lbl).clicked() && !sel {
+                        cfg.dancer_monitor_idx = i;
+                        actions.dancer_monitor_changed = true;
+                        actions.config_dirty = true;
+                    }
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        if ui
+            .add(egui::Slider::new(&mut cfg.dancer_scale, 0.5..=2.0).text(t.scale))
+            .changed()
+        {
+            actions.scale_changed = true;
+            actions.config_dirty = true;
+        }
+        if ui
+            .add(egui::Slider::new(&mut cfg.dancer_opacity, 0.25..=1.0).text(t.opacity))
+            .changed()
+        {
+            actions.config_dirty = true;
+        }
+        if ui
+            .add(egui::Slider::new(&mut cfg.dancer_yaw_deg, -180.0..=180.0).text(t.rotation))
+            .changed()
+        {
+            actions.config_dirty = true;
+        }
+    });
+}
+
+/// 外观与系统设置页（语言、黑白主题、帧率、全屏节能与资产目录管理）。
+fn render_settings_tab(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    catalog: &AssetCatalog,
+    t: &Tr,
+    pal: &Palette,
+    actions: &mut PanelActions,
+) {
+    card_frame(pal).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(t.settings_title)
+                .size(13.5)
+                .strong()
+                .color(pal.accent_blue),
+        );
+        ui.add_space(6.0);
+
+        // 语言切换：中文 / English / 日本語
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t.language_label)
+                    .size(11.5)
+                    .color(pal.muted),
+            );
+            for lang in UiLang::ALL {
+                let sel = cfg.ui_lang == lang;
+                if ui.selectable_label(sel, lang.label()).clicked() && !sel {
+                    cfg.ui_lang = lang;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        // 黑白背景主题切换
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(t.theme_label)
+                    .size(11.5)
+                    .color(pal.muted),
+            );
+            for theme in UiTheme::ALL {
+                let lbl = match theme {
+                    UiTheme::Dark => t.theme_dark,
+                    UiTheme::Light => t.theme_light,
+                };
+                let sel = cfg.ui_theme == theme;
+                if ui.selectable_label(sel, lbl).clicked() && !sel {
+                    cfg.ui_theme = theme;
+                    actions.theme_changed = true;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        // 节能帧率
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(t.fps_label).size(11.5).color(pal.muted));
+            for fps in [15u32, 30, 60] {
+                if ui
+                    .selectable_label(cfg.target_fps == fps, format!("{fps} FPS"))
+                    .clicked()
+                {
+                    cfg.target_fps = fps;
+                    actions.config_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut cfg.auto_pause_fullscreen, t.auto_pause_fs)
+            .changed()
+        {
+            actions.config_dirty = true;
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} ({} / {} / {})",
+                    t.assets_status,
+                    catalog.characters.len(),
+                    catalog.sequences.len(),
+                    catalog.sounds.len()
+                ))
+                .size(11.0)
+                .color(pal.muted),
+            );
+            if !cfg.asset_folders.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button(t.wp_refresh).clicked() {
+                        actions.refresh_asset_catalog = true;
+                    }
+                });
+            }
+        });
+        if cfg.asset_folders.is_empty() {
+            ui.label(
+                egui::RichText::new(t.assets_empty_hint)
+                    .size(10.5)
+                    .color(pal.muted),
+            );
+        } else {
+            for (i, dir) in cfg.asset_folders.iter().enumerate() {
+                let short = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Assets");
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(short).size(11.0).color(pal.text))
+                        .on_hover_text(dir.to_string_lossy());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            actions.remove_asset_folder = Some(i);
+                        }
+                    });
+                });
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(t.footer_hint)
+                .size(10.5)
+                .color(pal.muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(t.quit).clicked() {
+                actions.quit_app = true;
+            }
+        });
+    });
+}
+
+struct Palette {
+    bg: egui::Color32,
+    card_bg: egui::Color32,
+    card_stroke: egui::Color32,
+    title: egui::Color32,
+    text: egui::Color32,
+    muted: egui::Color32,
+    accent_blue: egui::Color32,
+    accent_green: egui::Color32,
+    accent_warm: egui::Color32,
+    toast_bg: egui::Color32,
+    toast_border: egui::Color32,
+    toast_fg: egui::Color32,
+}
+
+impl Palette {
+    fn for_theme(theme: UiTheme) -> Self {
+        match theme {
+            UiTheme::Dark => Self {
+                bg: egui::Color32::from_rgb(24, 26, 32),
+                card_bg: egui::Color32::from_rgb(33, 36, 44),
+                card_stroke: egui::Color32::from_rgb(52, 57, 70),
+                title: egui::Color32::from_rgb(240, 245, 255),
+                text: egui::Color32::from_rgb(215, 224, 236),
+                muted: egui::Color32::from_rgb(138, 154, 178),
+                accent_blue: egui::Color32::from_rgb(112, 206, 255),
+                accent_green: egui::Color32::from_rgb(130, 224, 190),
+                accent_warm: egui::Color32::from_rgb(255, 192, 125),
+                toast_bg: egui::Color32::from_rgb(26, 46, 40),
+                toast_border: egui::Color32::from_rgb(56, 118, 92),
+                toast_fg: egui::Color32::from_rgb(150, 236, 188),
+            },
+            UiTheme::Light => Self {
+                bg: egui::Color32::from_rgb(245, 247, 250),
+                card_bg: egui::Color32::from_rgb(255, 255, 255),
+                card_stroke: egui::Color32::from_rgb(218, 224, 234),
+                title: egui::Color32::from_rgb(24, 30, 42),
+                text: egui::Color32::from_rgb(42, 48, 60),
+                muted: egui::Color32::from_rgb(100, 112, 130),
+                accent_blue: egui::Color32::from_rgb(0, 108, 195),
+                accent_green: egui::Color32::from_rgb(18, 135, 92),
+                accent_warm: egui::Color32::from_rgb(192, 102, 18),
+                toast_bg: egui::Color32::from_rgb(232, 246, 239),
+                toast_border: egui::Color32::from_rgb(122, 194, 158),
+                toast_fg: egui::Color32::from_rgb(22, 102, 66),
+            },
+        }
+    }
+}
+
+fn card_frame(pal: &Palette) -> egui::Frame {
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(33, 36, 44))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(52, 57, 70)))
+        .fill(pal.card_bg)
+        .stroke(egui::Stroke::new(1.0, pal.card_stroke))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(10))
 }
 
-/// 配置类 Windows 11 深色主题与微软蓝高亮配色。
-fn configure_bing_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
+/// 应用深色/浅色主题至 egui 控件视觉系统。
+fn apply_egui_theme(ctx: &egui::Context, theme: UiTheme) {
+    let mut visuals = match theme {
+        UiTheme::Dark => egui::Visuals::dark(),
+        UiTheme::Light => egui::Visuals::light(),
+    };
     visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
@@ -1088,33 +1077,54 @@ fn configure_bing_dark_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-/// 加载 Windows 系统内置中文字体（优先微软雅黑），避免中文界面出现方块乱码。
-fn configure_chinese_fonts(ctx: &egui::Context) {
+/// 加载 Windows 中文字体（微软雅黑）与日文回退字体（Yu Gothic / Meiryo），确保中英日三语零乱码。
+fn configure_cjk_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
+    let zh_candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
     ];
-    for path in candidates {
+    for path in zh_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
-                "msyh".to_owned(),
+                "cjk_zh".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
             );
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
-                .insert(0, "msyh".to_owned());
+                .insert(0, "cjk_zh".to_owned());
             fonts
                 .families
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
-                .push("msyh".to_owned());
+                .push("cjk_zh".to_owned());
             break;
         }
     }
+
+    let ja_candidates = [
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+    ];
+    for path in ja_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "cjk_ja".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            let fam = fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default();
+            let idx = 1.min(fam.len());
+            fam.insert(idx, "cjk_ja".to_owned());
+            break;
+        }
+    }
+
     ctx.set_fonts(fonts);
 }
