@@ -2,6 +2,14 @@
 
 All notable changes to **Xiaoru Desktop Dynamic Tools** are documented in this file.
 
+## [0.5.3] - 2026-11-30
+
+### Fixed
+- **彻底修复静音/停止音乐后偶发恢复发声的 3 处音频缺陷**：
+  1. 点击「停止」关闭音乐后，后台 `.dsq` 编舞倒计时结束自动切下一支舞时不再擅自重新播放音频（新增 `audio_stopped_by_user` 状态，保持静音编舞直至用户主动切歌/选曲）；
+  2. 本地音乐自动连播下一曲时不再强制把 `music_muted` 重置为 `false`；
+  3. 动态视频壁纸（`.mp4` 等）在 `SetSource` 前后及元数据拓扑就绪后三重强制 `SetMuted(true) + SetVolume(0.0)`，彻底杜绝带音轨的视频壁纸漏音。
+
 ## [0.5.2] - 2026-11-29
 
 ### Fixed

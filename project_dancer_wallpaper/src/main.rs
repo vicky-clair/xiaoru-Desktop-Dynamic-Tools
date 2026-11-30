@@ -73,6 +73,7 @@ struct App {
     motion: Option<MotionPoolHandle>,
     sequence: Option<LoadedSequence>,
     audio: AudioPlayer,
+    audio_stopped_by_user: bool,
     custom_music_playlist: Vec<PathBuf>,
     seq_clock_secs: f32,
 
@@ -161,6 +162,7 @@ impl App {
             motion: None,
             sequence: None,
             audio,
+            audio_stopped_by_user: false,
             custom_music_playlist: Vec::new(),
             seq_clock_secs: 0.0,
             panel: None,
@@ -344,7 +346,8 @@ impl App {
     }
 
     /// 播放本地音乐并自动扫描同目录全部音频作为连续播放队列。
-    fn load_custom_music_path(&mut self, path: PathBuf) {
+    /// 仅当 `user_initiated == true`（用户主动导入）时解除静音；后台自动连播严格保持用户静音设置。
+    fn load_custom_music_path(&mut self, path: PathBuf, user_initiated: bool) {
         let lang = self.cfg.ui_lang;
         match self.audio.play_file(&path) {
             Ok(_) => {
@@ -357,7 +360,10 @@ impl App {
                     .to_string();
                 self.cfg.custom_music_path = Some(path);
                 self.cfg.dancer_paused = false;
-                self.cfg.music_muted = false;
+                if user_initiated {
+                    self.audio_stopped_by_user = false;
+                    self.cfg.music_muted = false;
+                }
                 self.save_config();
                 self.sync_audio_state();
                 self.set_toast(i18n::fmt_local_music(lang, &name, total));
@@ -367,7 +373,10 @@ impl App {
     }
 
     /// 切换上一首 / 下一首（本地音乐模式切同目录下一首，`.dsq` 模式自动跳过无声片段）。
-    fn step_music_or_sequence(&mut self, step_back: bool) {
+    fn step_music_or_sequence(&mut self, step_back: bool, user_initiated: bool) {
+        if user_initiated {
+            self.audio_stopped_by_user = false;
+        }
         if let Some(cur_custom) = self.cfg.custom_music_path.clone()
             && !self.custom_music_playlist.is_empty()
         {
@@ -384,17 +393,19 @@ impl App {
                 (idx + 1) % n
             };
             let next_path = self.custom_music_playlist[next_idx].clone();
-            self.load_custom_music_path(next_path);
+            self.load_custom_music_path(next_path, false);
             return;
         }
 
-        // `.dsq` 舞曲模式：自动连播时要求具备有效配乐，彻底避免撞到无声片段后断播
+        // `.dsq` 舞曲模式：自动连播时要求具备有效配乐，彻底避免撞到无声片段后断播；
+        // 若用户曾点击「停止」，自动切下一曲编舞时继续保持无声，绝不擅自恢复发声
+        let auto_play_audio = !self.audio_stopped_by_user;
         if let Some(next_p) = self.catalog.next_sequence(
             self.cfg.selected_sequence.as_deref(),
             step_back,
-            self.cfg.music_auto_next,
+            self.cfg.music_auto_next && auto_play_audio,
         ) {
-            self.load_sequence_path(next_p, true);
+            self.load_sequence_path(next_p, auto_play_audio);
         } else {
             self.set_toast(tr(self.cfg.ui_lang).toast_no_dsq.to_string());
         }
@@ -1003,7 +1014,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(custom_mp3) = self.cfg.custom_music_path.clone()
             && custom_mp3.exists()
         {
-            self.load_custom_music_path(custom_mp3);
+            self.load_custom_music_path(custom_mp3, false);
         } else if let Some(seq_path) = self.cfg.selected_sequence.clone()
             && seq_path.exists()
         {
@@ -1053,7 +1064,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ImportMotion => self.pick_and_import_motion(),
             UserEvent::ImportSequence => self.pick_and_import_sequence(),
             UserEvent::ImportCustomMusic => self.pick_and_import_custom_music(),
-            UserEvent::SequenceNext => self.step_music_or_sequence(false),
+            UserEvent::SequenceNext => self.step_music_or_sequence(false, true),
             UserEvent::ToggleMute => {
                 self.cfg.music_muted = !self.cfg.music_muted;
                 self.save_config();
@@ -1117,11 +1128,12 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::DialogPickedSequence(path) => {
                 self.finish_file_dialog();
+                self.audio_stopped_by_user = false;
                 self.load_sequence_path(path, true);
             }
             UserEvent::DialogPickedCustomMusic(path) => {
                 self.finish_file_dialog();
-                self.load_custom_music_path(path);
+                self.load_custom_music_path(path, true);
             }
             UserEvent::DialogPickedAssetFolder(folder) => {
                 self.finish_file_dialog();
@@ -1326,19 +1338,21 @@ impl ApplicationHandler<UserEvent> for App {
                         self.pick_and_import_sequence();
                     }
                     if let Some(sp) = actions.select_sequence {
+                        self.audio_stopped_by_user = false;
                         self.load_sequence_path(sp, true);
                     }
                     if actions.seq_prev {
-                        self.step_music_or_sequence(true);
+                        self.step_music_or_sequence(true, true);
                     }
                     if actions.seq_next {
-                        self.step_music_or_sequence(false);
+                        self.step_music_or_sequence(false, true);
                     }
                     if actions.import_custom_music {
                         self.pick_and_import_custom_music();
                     }
                     if actions.stop_music {
                         self.audio.stop();
+                        self.audio_stopped_by_user = true;
                         self.cfg.custom_music_path = None;
                         self.custom_music_playlist.clear();
                         self.save_config();
@@ -1454,7 +1468,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.cfg.custom_music_path.is_some() && self.custom_music_playlist.len() > 1;
                 let can_next_seq = self.sequence.is_some() && self.catalog.sequences.len() > 1;
                 if self.cfg.music_auto_next && (can_next_custom || can_next_seq) {
-                    self.step_music_or_sequence(false);
+                    self.step_music_or_sequence(false, false);
                 } else {
                     let _ = self.audio.restart_current();
                     self.seq_clock_secs = 0.0;
@@ -1485,7 +1499,7 @@ impl ApplicationHandler<UserEvent> for App {
                         if self.seq_clock_secs >= seq.fallback_duration_secs {
                             self.seq_clock_secs = 0.0;
                             if self.cfg.music_auto_next && self.catalog.sequences.len() > 1 {
-                                self.step_music_or_sequence(false);
+                                self.step_music_or_sequence(false, false);
                             }
                         }
                     }

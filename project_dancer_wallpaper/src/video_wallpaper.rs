@@ -88,6 +88,7 @@ impl VideoSlot {
         unsafe {
             let _ = engine.Pause();
             let _ = engine.SetMuted(true);
+            let _ = engine.SetVolume(0.0);
             let _ = engine.SetLoop(true);
             let _ = engine.SetAutoPlay(!paused);
 
@@ -96,6 +97,8 @@ impl VideoSlot {
             engine
                 .SetSource(&bstr)
                 .map_err(|e| format!("切换视频壁纸失败 ({}): {e}", path.display()))?;
+            let _ = engine.SetMuted(true);
+            let _ = engine.SetVolume(0.0);
             let _ = engine.Load();
             if !paused {
                 let _ = engine.Play();
@@ -116,6 +119,9 @@ impl VideoSlot {
         let mut vid_w = 0u32;
         let mut vid_h = 0u32;
         unsafe {
+            // 元数据/拓扑就绪后再次强制静音与零音量，彻底杜绝带音轨的 .mp4 视频壁纸漏音
+            let _ = engine.SetMuted(true);
+            let _ = engine.SetVolume(0.0);
             let border = MFARGB {
                 rgbBlue: 0,
                 rgbGreen: 0,
@@ -645,6 +651,7 @@ fn create_video_slot(
         let engine_ex = engine.cast::<IMFMediaEngineEx>().ok();
 
         let _ = engine.SetMuted(true);
+        let _ = engine.SetVolume(0.0);
         let _ = engine.SetLoop(true);
         let _ = engine.SetAutoPlay(!paused);
 
@@ -653,6 +660,8 @@ fn create_video_slot(
         engine
             .SetSource(&bstr)
             .map_err(|e| format!("加载视频壁纸失败 ({}): {e}", path.display()))?;
+        let _ = engine.SetMuted(true);
+        let _ = engine.SetVolume(0.0);
         let _ = engine.Load();
         if !paused {
             let _ = engine.Play();
