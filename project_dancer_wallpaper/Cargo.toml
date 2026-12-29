@@ -1,12 +1,13 @@
 [package]
 name = "xiaoru-desktop-dynamic-tools"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Xiaoru Desktop Dynamic Tools — 轻量级 Windows 10/11 多屏壁纸轮播与 3D 音乐跳舞人偶工具 (Rust + Zig)"
 
 [dependencies]
-# GPU 离屏渲染与窗口事件循环
-wgpu = "24.0"
+# GPU 离屏渲染与窗口事件循环（仅启用 Windows DX12 与 WGSL，裁剪未使用的 Vulkan/GLES 后端）
+wgpu = { version = "24.0", default-features = false, features = ["dx12", "wgsl"] }
 winit = "0.30"
 # 轻量级即时模式控制面板 UI
 egui = "0.31"

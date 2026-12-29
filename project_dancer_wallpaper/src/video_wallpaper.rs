@@ -8,7 +8,7 @@ use crate::dcomp::DisplayMonitor;
 use crate::wallpaper::{MonitorWallpaperMode, WallpaperFit};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{
     BOOL, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT,
     RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
     IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
     MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
     MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION, MFARGB, MFCreateAttributes, MFSTARTUP_NOSOCKET,
     MFStartup, MFVideoNormalizedRect,
@@ -30,21 +30,22 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FindWindowExW, FindWindowW,
-    GetSystemMetrics, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_NORMAL, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetParent, SetWindowPos, ShowWindow, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    GetSystemMetrics, IsWindow, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 use windows::core::{BSTR, IUnknown, Interface, PCWSTR, w};
 
 const VIDEO_WND_CLASS: PCWSTR = w!("XiaoruDesktopVideoWallpaperHost");
-static REGISTER_CLASS_ONCE: Once = Once::new();
-static MF_INIT_ONCE: Once = Once::new();
+static REGISTER_CLASS_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
+static MF_INIT_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Media Foundation 异步回调实现（视频元数据就绪或尺寸变化时标记需要刷新缩放布局）。
+/// Media Foundation 异步回调实现（监听元数据就绪、尺寸变更及异步解码错误事件）。
 #[windows::core::implement(IMFMediaEngineNotify)]
 struct VideoEngineNotify {
     needs_layout: Arc<AtomicBool>,
+    has_error: Arc<AtomicBool>,
 }
 
 impl IMFMediaEngineNotify_Impl for VideoEngineNotify_Impl {
@@ -55,6 +56,9 @@ impl IMFMediaEngineNotify_Impl for VideoEngineNotify_Impl {
             || event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32
         {
             self.needs_layout.store(true, Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+            self.has_error.store(true, Ordering::Release);
+            self.needs_layout.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -71,6 +75,8 @@ struct VideoSlot {
     engine_ex: Option<IMFMediaEngineEx>,
     _notify: IUnknown,
     needs_layout: Arc<AtomicBool>,
+    has_error: Arc<AtomicBool>,
+    layout_retries: u8,
     path: PathBuf,
 }
 
@@ -105,6 +111,8 @@ impl VideoSlot {
             }
         }
         self.path = path.to_path_buf();
+        self.has_error.store(false, Ordering::Release);
+        self.layout_retries = 0;
         self.needs_layout.store(true, Ordering::Release);
         let _ = self.apply_fit(fit);
         Ok(())
@@ -250,24 +258,68 @@ impl VideoWallpaperManager {
     /// 实时更新全部活跃视频壁纸的缩放适配模式（`填充 / 适应 / 拉伸 / 居中 / 跨区`），无需重启视频。
     pub fn set_fit(&mut self, fit: WallpaperFit) {
         self.fit = fit;
-        for slot in &self.slots {
+        for slot in &mut self.slots {
+            slot.layout_retries = 0;
             if !slot.apply_fit(fit) {
                 slot.needs_layout.store(true, Ordering::Release);
             }
         }
     }
 
-    /// 轮询并应用刚加载完元数据的视频槽位缩放布局（零开销原子检查，在事件循环中调用）。
-    pub fn sync_layout_if_needed(&self) {
-        for slot in &self.slots {
-            if slot.needs_layout.load(Ordering::Acquire) && slot.apply_fit(self.fit) {
-                slot.needs_layout.store(false, Ordering::Release);
+    /// 轮询并应用刚加载完元数据的视频槽位缩放布局（零开销原子检查，带重试上限防止异常视频 60 Hz 空转）。
+    pub fn sync_layout_if_needed(&mut self) {
+        for slot in &mut self.slots {
+            if slot.needs_layout.load(Ordering::Acquire) {
+                if slot.apply_fit(self.fit) {
+                    slot.needs_layout.store(false, Ordering::Release);
+                    slot.layout_retries = 0;
+                } else {
+                    slot.layout_retries = slot.layout_retries.saturating_add(1);
+                    if slot.layout_retries >= 60 {
+                        // 等待元数据事件重新触发，不再每帧盲目轮询 COM
+                        slot.needs_layout.store(false, Ordering::Release);
+                    }
+                }
             }
         }
     }
 
+    /// 1 Hz 健康巡检：检测异步解码错误或 `explorer.exe` 重启导致的 `WorkerW` / 子窗口失效。
+    /// 返回 `Ok(true)` 表示需要重建恢复（例如资源管理器重启），`Err(msg)` 表示视频解码失败已清理。
+    pub fn check_health(&mut self) -> Result<bool, String> {
+        if self.slots.is_empty() {
+            return Ok(false);
+        }
+        let workerw_dead = self
+            .workerw
+            .is_some_and(|w| unsafe { !IsWindow(w).as_bool() });
+        let any_hwnd_dead = self
+            .slots
+            .iter()
+            .any(|s| unsafe { !IsWindow(s.hwnd).as_bool() });
+        if workerw_dead || any_hwnd_dead {
+            self.stop_all();
+            return Ok(true);
+        }
+        if let Some(failed) = self
+            .slots
+            .iter()
+            .find(|s| s.has_error.load(Ordering::Acquire))
+        {
+            let name = failed
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .to_string();
+            self.stop_all();
+            return Err(format!("视频壁纸解码失败（已自动停止）: {name}"));
+        }
+        Ok(false)
+    }
+
     /// 为指定显示器矩形列表启动或**就地切换**动态视频壁纸（每项 `(显示器矩形, 视频路径)`）。
-    /// 当目标槽位数量与屏幕矩形与当前活跃槽位一致时，直接复用已有 `IMFMediaEngine` + `HWND` 仅切换 `SetSource`，
+    /// 当目标槽位数量与屏幕矩形与当前活跃槽位一致且底层 `HWND` 均仍存活时，直接复用已有 `IMFMediaEngine` + `HWND` 仅切换 `SetSource`，
     /// 彻底避免长时轮播反复重建 COM 解码管线导致的内存/句柄/线程泄漏。
     pub fn apply_slots(
         &mut self,
@@ -283,10 +335,16 @@ impl VideoWallpaperManager {
         }
 
         let (vx, vy) = virtual_screen_origin();
-        let can_reuse = self.slots.len() == assignments.len()
+        let workerw_alive = self
+            .workerw
+            .is_some_and(|w| unsafe { IsWindow(w).as_bool() });
+        let can_reuse = workerw_alive
+            && self.slots.len() == assignments.len()
             && self.slots.iter().zip(assignments.iter()).all(
                 |(slot, &((left, top, right, bottom), _))| {
-                    slot.x == left - vx
+                    (unsafe { IsWindow(slot.hwnd).as_bool() })
+                        && !slot.has_error.load(Ordering::Acquire)
+                        && slot.x == left - vx
                         && slot.y == top - vy
                         && slot.width == (right - left).max(1)
                         && slot.height == (bottom - top).max(1)
@@ -544,43 +602,58 @@ unsafe extern "system" fn video_host_wnd_proc(
 }
 
 fn ensure_mf_and_window_class() -> Result<(), String> {
-    let mut mf_err: Option<String> = None;
-    MF_INIT_ONCE.call_once(|| unsafe {
-        // UI 主线程由 winit/tray/Shell 初始化为 STA；此处显式校验返回码，放行 S_OK/S_FALSE/RPC_E_CHANGED_MODE
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
-            mf_err = Some(format!("初始化 COM 线程套间失败: {hr:?}"));
-            return;
-        }
-        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
-            mf_err = Some(format!("初始化 Windows Media Foundation 失败: {e}"));
-        }
-    });
-    if let Some(e) = mf_err {
-        return Err(e);
-    }
+    MF_INIT_RESULT
+        .get_or_init(|| unsafe {
+            // UI 主线程由 winit/tray/Shell 初始化为 STA；此处显式校验返回码，放行 S_OK/S_FALSE/RPC_E_CHANGED_MODE
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+                return Err(format!("初始化 COM 线程套间失败: {hr:?}"));
+            }
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+                .map_err(|e| format!("初始化 Windows Media Foundation 失败: {e}"))
+        })
+        .clone()?;
 
-    let mut cls_err: Option<String> = None;
-    REGISTER_CLASS_ONCE.call_once(|| unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(video_host_wnd_proc),
-            hInstance: hinst.into(),
-            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: VIDEO_WND_CLASS,
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 {
-            let err = GetLastError();
-            if err != ERROR_CLASS_ALREADY_EXISTS {
-                cls_err = Some(format!("注册视频壁纸窗口类失败: {err:?}"));
+    REGISTER_CLASS_RESULT
+        .get_or_init(|| unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(video_host_wnd_proc),
+                hInstance: hinst.into(),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                lpszClassName: VIDEO_WND_CLASS,
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                let err = GetLastError();
+                if err != ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(format!("注册视频壁纸窗口类失败: {err:?}"));
+                }
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+/// 局部 RAII 窗口守卫：确保 `create_video_slot` 任意中间步骤报错提前返回时自动销毁已创建的子窗口，杜绝黑屏孤儿窗口。
+struct HwndGuard(HWND);
+
+impl HwndGuard {
+    fn take(mut self) -> HWND {
+        let h = self.0;
+        self.0 = HWND::default();
+        h
+    }
+}
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.0);
             }
         }
-    });
-    if let Some(e) = cls_err {
-        return Err(e);
     }
-    Ok(())
 }
 
 fn create_video_slot(
@@ -609,10 +682,11 @@ fn create_video_slot(
             None,
         )
         .map_err(|e| format!("创建视频壁纸承载窗口失败: {e}"))?;
+        let hwnd_guard = HwndGuard(hwnd);
 
-        let _ = SetParent(hwnd, workerw);
+        let _ = SetParent(hwnd_guard.0, workerw);
         let _ = SetWindowPos(
-            hwnd,
+            hwnd_guard.0,
             HWND::default(),
             x,
             y,
@@ -620,11 +694,13 @@ fn create_video_slot(
             h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = ShowWindow(hwnd_guard.0, SW_SHOWNA);
 
         let needs_layout = Arc::new(AtomicBool::new(true));
+        let has_error = Arc::new(AtomicBool::new(false));
         let notify_obj: IMFMediaEngineNotify = VideoEngineNotify {
             needs_layout: needs_layout.clone(),
+            has_error: has_error.clone(),
         }
         .into();
         let notify_unk: IUnknown = notify_obj
@@ -639,7 +715,10 @@ fn create_video_slot(
             .SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify_unk)
             .map_err(|e| format!("绑定视频回调失败: {e}"))?;
         attrs
-            .SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd.0 as usize as u64)
+            .SetUINT64(
+                &MF_MEDIA_ENGINE_PLAYBACK_HWND,
+                hwnd_guard.0.0 as usize as u64,
+            )
             .map_err(|e| format!("绑定视频渲染 HWND 失败: {e}"))?;
 
         let factory: IMFMediaEngineClassFactory =
@@ -650,25 +729,9 @@ fn create_video_slot(
             .map_err(|e| format!("创建硬件视频解码引擎失败: {e}"))?;
         let engine_ex = engine.cast::<IMFMediaEngineEx>().ok();
 
-        let _ = engine.SetMuted(true);
-        let _ = engine.SetVolume(0.0);
-        let _ = engine.SetLoop(true);
-        let _ = engine.SetAutoPlay(!paused);
-
-        let clean_path = normalize_mf_path(path);
-        let bstr = BSTR::from(clean_path.as_str());
-        engine
-            .SetSource(&bstr)
-            .map_err(|e| format!("加载视频壁纸失败 ({}): {e}", path.display()))?;
-        let _ = engine.SetMuted(true);
-        let _ = engine.SetVolume(0.0);
-        let _ = engine.Load();
-        if !paused {
-            let _ = engine.Play();
-        }
-
-        Ok(VideoSlot {
-            hwnd,
+        // 立刻移交进 VideoSlot（受 Drop 保护），此后 SetSource 若出错将自动执行 Shutdown + DestroyWindow
+        let slot = VideoSlot {
+            hwnd: hwnd_guard.take(),
             x,
             y,
             width: w,
@@ -677,8 +740,30 @@ fn create_video_slot(
             engine_ex,
             _notify: notify_unk,
             needs_layout,
+            has_error,
+            layout_retries: 0,
             path: path.to_path_buf(),
-        })
+        };
+
+        if let Some(eng) = &slot.engine {
+            let _ = eng.SetMuted(true);
+            let _ = eng.SetVolume(0.0);
+            let _ = eng.SetLoop(true);
+            let _ = eng.SetAutoPlay(!paused);
+
+            let clean_path = normalize_mf_path(path);
+            let bstr = BSTR::from(clean_path.as_str());
+            eng.SetSource(&bstr)
+                .map_err(|e| format!("加载视频壁纸失败 ({}): {e}", path.display()))?;
+            let _ = eng.SetMuted(true);
+            let _ = eng.SetVolume(0.0);
+            let _ = eng.Load();
+            if !paused {
+                let _ = eng.Play();
+            }
+        }
+
+        Ok(slot)
     }
 }
 
@@ -744,17 +829,8 @@ fn find_wallpaper_workerw() -> Option<HWND> {
             Some(&mut result),
         );
 
-        // 1. Windows 10 & Windows 11 <= 23H2：顶层 EnumWindows 找到含 SHELLDLL_DefView 的窗口，其后的顶层 WorkerW 即壁纸层
-        let mut found = HWND::default();
-        let _ = EnumWindows(
-            Some(enum_find_workerw_proc),
-            LPARAM((&mut found as *mut HWND) as isize),
-        );
-        if !found.0.is_null() {
-            return Some(found);
-        }
-
-        // 2. Windows 11 24H2+：SHELLDLL_DefView 与 WorkerW 均为 Progman 的直接子窗口
+        // 1. 优先检查 Windows 11 24H2+ 结构：SHELLDLL_DefView 与 WorkerW 均为 Progman 的直接子窗口
+        //    必须先于 EnumWindows 执行，防止 EnumWindows 误命中 Progman 后取到无关顶层 WorkerW
         if let Ok(def_view) = FindWindowExW(
             progman,
             HWND::default(),
@@ -768,13 +844,35 @@ fn find_wallpaper_workerw() -> Option<HWND> {
             return Some(child_worker);
         }
 
+        // 2. Windows 10 & Windows 11 <= 23H2：顶层 EnumWindows 找到含 SHELLDLL_DefView 的窗口（跳过 Progman），其后的顶层 WorkerW 即壁纸层
+        let mut ctx = EnumWorkerCtx {
+            progman,
+            found: HWND::default(),
+        };
+        let _ = EnumWindows(
+            Some(enum_find_workerw_proc),
+            LPARAM((&mut ctx as *mut EnumWorkerCtx) as isize),
+        );
+        if !ctx.found.0.is_null() {
+            return Some(ctx.found);
+        }
+
         // 兜底：若系统未拆出独立 WorkerW，则退回 Progman
         Some(progman)
     }
 }
 
+struct EnumWorkerCtx {
+    progman: HWND,
+    found: HWND,
+}
+
 unsafe extern "system" fn enum_find_workerw_proc(top_hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
+        let ctx = lparam.0 as *mut EnumWorkerCtx;
+        if ctx.is_null() || top_hwnd == (*ctx).progman {
+            return BOOL(1);
+        }
         if let Ok(def_view) = FindWindowExW(
             top_hwnd,
             HWND::default(),
@@ -785,10 +883,7 @@ unsafe extern "system" fn enum_find_workerw_proc(top_hwnd: HWND, lparam: LPARAM)
                 FindWindowExW(HWND::default(), top_hwnd, w!("WorkerW"), PCWSTR::null())
             && !workerw.0.is_null()
         {
-            let out = lparam.0 as *mut HWND;
-            if !out.is_null() {
-                *out = workerw;
-            }
+            (*ctx).found = workerw;
             return BOOL(0);
         }
         BOOL(1)
@@ -958,8 +1053,10 @@ mod tests {
             )
             .unwrap();
             let ready = Arc::new(AtomicBool::new(false));
+            let has_err = Arc::new(AtomicBool::new(false));
             let notify_obj: IMFMediaEngineNotify = VideoEngineNotify {
                 needs_layout: ready.clone(),
+                has_error: has_err,
             }
             .into();
             let notify_unk: IUnknown = notify_obj.cast().unwrap();

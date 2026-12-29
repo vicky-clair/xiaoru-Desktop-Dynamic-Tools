@@ -37,8 +37,8 @@ use crate::state::{AppConfig, AssetCatalog, is_likely_prop_dcz, scan_sibling_aud
 use crate::tray::{TrayController, UserEvent};
 use crate::video_wallpaper::VideoWallpaperManager;
 use crate::wallpaper::{
-    MonitorWallpaperMode, WallpaperPlaylist, apply_os_wallpapers, desktop_monitor_count,
-    is_video_wallpaper, scan_wallpaper_sources,
+    MonitorWallpaperMode, WallpaperPlaylist, apply_os_wallpapers, apply_static_wallpapers_to_rects,
+    desktop_monitor_count, is_video_wallpaper, scan_wallpaper_sources,
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -85,7 +85,10 @@ struct App {
     current_monitor_wallpapers: Vec<PathBuf>,
     video_wallpaper: VideoWallpaperManager,
     scanning_wallpapers: bool,
+    wallpaper_scan_gen: u64,
     next_slide_at: Option<Instant>,
+    config_dirty_since: Option<Instant>,
+    last_idle_panel_redraw_at: Instant,
 
     frame_f: f32,
     last_tick: Instant,
@@ -172,7 +175,10 @@ impl App {
             current_monitor_wallpapers: Vec::new(),
             video_wallpaper: VideoWallpaperManager::new(),
             scanning_wallpapers: false,
+            wallpaper_scan_gen: 0,
             next_slide_at,
+            config_dirty_since: None,
+            last_idle_panel_redraw_at: now,
             frame_f: 0.0,
             last_tick: now,
             next_frame_at: now,
@@ -195,6 +201,8 @@ impl App {
     }
 
     fn trigger_wallpaper_scan(&mut self) {
+        self.wallpaper_scan_gen = self.wallpaper_scan_gen.wrapping_add(1);
+        let scan_id = self.wallpaper_scan_gen;
         if self.cfg.wallpaper_folders.is_empty() && self.cfg.wallpaper_files.is_empty() {
             self.playlist.set_entries(
                 Vec::new(),
@@ -210,7 +218,7 @@ impl App {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let entries = scan_wallpaper_sources(&folders, &files);
-            let _ = proxy.send_event(UserEvent::WallpaperLibraryScanned(entries));
+            let _ = proxy.send_event(UserEvent::WallpaperLibraryScanned(scan_id, entries));
         });
     }
 
@@ -446,16 +454,19 @@ impl App {
             return;
         }
 
-        // 含动态视频壁纸（.mp4 等）：按多屏策略分发；若混合静态图则先应用静态层，再在对应屏挂载硬件解码视频层
+        // 含动态视频壁纸（.mp4 等）：按多屏策略分发；若混合静态图则按精确屏幕矩形应用静态层，再挂载硬件解码视频层
         self.monitors = enumerate_monitors();
         let all_assigns = VideoWallpaperManager::build_assignments(&paths, mode, &self.monitors);
-        let static_paths: Vec<PathBuf> = paths
+        let static_assigns: Vec<((i32, i32, i32, i32), PathBuf)> = all_assigns
             .iter()
-            .filter(|p| !is_video_wallpaper(p))
+            .filter(|(_, p)| !is_video_wallpaper(p))
             .cloned()
             .collect();
-        if !static_paths.is_empty() {
-            let _ = apply_os_wallpapers(&static_paths, self.cfg.wallpaper_fit, mode, &cache);
+        if !static_assigns.is_empty()
+            && let Err(e) =
+                apply_static_wallpapers_to_rects(&static_assigns, self.cfg.wallpaper_fit, &cache)
+        {
+            self.set_error_toast(e);
         }
 
         let video_assigns: Vec<((i32, i32, i32, i32), PathBuf)> = all_assigns
@@ -536,7 +547,22 @@ impl App {
         }
     }
 
+    fn mark_config_dirty(&mut self) {
+        self.config_dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    fn flush_dirty_config_if_due(&mut self, force: bool) {
+        let Some(since) = self.config_dirty_since else {
+            return;
+        };
+        if force || since.elapsed() >= Duration::from_millis(400) {
+            self.config_dirty_since = None;
+            self.save_config();
+        }
+    }
+
     fn save_config(&mut self) {
+        self.config_dirty_since = None;
         if let Err(e) = self.cfg.save() {
             let msg = i18n::fmt_save_failed(self.cfg.ui_lang, &e);
             self.set_error_toast(msg);
@@ -553,6 +579,7 @@ impl App {
     }
 
     fn set_error_toast(&mut self, msg: String) {
+        crate::state::append_diag_log(&msg);
         if let Some(p) = &mut self.panel {
             p.status_toast = Some((msg, true));
             if self.panel_visible {
@@ -929,7 +956,16 @@ impl ApplicationHandler<UserEvent> for App {
         );
 
         let dancer_sz = dancer_win.inner_size();
-        let (dx, dy) = self.cfg.dancer_pos.unwrap_or_else(|| {
+        // 校验已保存坐标是否落在任一当前已连接显示器的工作区内（防止副屏拔除后人偶永久处于屏幕外）
+        let valid_saved_pos = self.cfg.dancer_pos.filter(|&(px, py)| {
+            self.monitors.iter().any(|m| {
+                px + (dancer_sz.width as i32) > m.work.left
+                    && px < m.work.right
+                    && py + (dancer_sz.height as i32) > m.work.top
+                    && py < m.work.bottom
+            })
+        });
+        let (dx, dy) = valid_saved_pos.unwrap_or_else(|| {
             compute_dancer_pos_on_monitor(
                 self.cfg.dancer_monitor_idx,
                 dancer_sz.width as i32,
@@ -1044,7 +1080,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.save_config();
                 self.reset_slideshow_timer();
             }
-            UserEvent::WallpaperLibraryScanned(entries) => {
+            UserEvent::WallpaperLibraryScanned(scan_id, entries) => {
+                if scan_id != self.wallpaper_scan_gen {
+                    return;
+                }
                 self.scanning_wallpapers = false;
                 let total = entries.len();
                 let had_current = self.cfg.current_wallpaper.is_some();
@@ -1179,8 +1218,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 WindowEvent::Moved(pos) => {
-                    self.cfg.dancer_pos = Some((pos.x, pos.y));
-                    self.save_config();
+                    // 过滤 Windows 最小化哨兵坐标（如 -32000, -32000），避免污染持久化窗口位置
+                    if pos.x > -30000 && pos.y > -30000 {
+                        self.cfg.dancer_pos = Some((pos.x, pos.y));
+                        self.mark_config_dirty();
+                    }
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -1206,7 +1248,7 @@ impl ApplicationHandler<UserEvent> for App {
                         MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 40.0,
                     };
                     self.cfg.dancer_scale = (self.cfg.dancer_scale + dy * 0.08).clamp(0.5, 2.0);
-                    self.save_config();
+                    self.mark_config_dirty();
                     self.apply_dancer_scale();
                 }
                 WindowEvent::RedrawRequested => {
@@ -1410,11 +1452,12 @@ impl ApplicationHandler<UserEvent> for App {
                         self.move_dancer_to_monitor(true);
                     }
                     if actions.config_dirty {
-                        self.save_config();
+                        self.mark_config_dirty();
                     }
                     if actions.quit_app {
                         self.video_wallpaper.stop_all();
                         self.audio.stop();
+                        self.flush_dirty_config_if_due(true);
                         let _ = self.cfg.save();
                         event_loop.exit();
                     }
@@ -1433,12 +1476,15 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
 
+        // 防抖落盘：拖动人偶/滑块结束后 400 ms 统一写一次 config.json，杜绝 UI 线程写盘风暴
+        self.flush_dirty_config_if_due(false);
+
         // 若动态视频壁纸刚刚完成元数据解码，立刻应用当前缩放适配模式（填充/适应/拉伸/居中/跨区）
         if self.video_wallpaper.is_active() {
             self.video_wallpaper.sync_layout_if_needed();
         }
 
-        // 1 Hz 低频巡检：内存统计、全屏节能检测、壁纸定时轮播、音乐连续播放切歌
+        // 1 Hz 低频巡检：内存统计、全屏节能检测、视频壁纸健康恢复、壁纸定时轮播、音乐连续播放切歌
         if now.duration_since(self.last_telemetry_at) >= Duration::from_secs(1) {
             self.last_telemetry_at = now;
             self.cached_mem_mb = current_process_memory_mb();
@@ -1452,6 +1498,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
+            if self.video_wallpaper.is_active() {
+                match self.video_wallpaper.check_health() {
+                    Ok(true) => {
+                        // explorer.exe 重启导致 WorkerW/HWND 失效：自动重新挂载当前动态壁纸
+                        if !self.current_monitor_wallpapers.is_empty() {
+                            let batch = self.current_monitor_wallpapers.clone();
+                            self.apply_wallpapers_batch(batch);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => self.set_error_toast(e),
+                }
+            }
+
             if self.cfg.slideshow_enabled && !self.playlist.is_empty() {
                 if let Some(due) = self.next_slide_at {
                     if now >= due {
@@ -1462,16 +1522,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
-            // 修复连续播放：音频播完时无论处于 .dsq 模式还是本地音乐模式均自动无缝连播下一首
+            // 修复连续播放：音频播完时自动无缝连播下一首；若重播/切歌失败则停止音轨防止 1 Hz 无限重试风暴
             if self.audio.is_finished() && !self.cfg.dancer_paused && !self.fullscreen_auto_paused {
                 let can_next_custom =
                     self.cfg.custom_music_path.is_some() && self.custom_music_playlist.len() > 1;
                 let can_next_seq = self.sequence.is_some() && self.catalog.sequences.len() > 1;
                 if self.cfg.music_auto_next && (can_next_custom || can_next_seq) {
                     self.step_music_or_sequence(false, false);
-                } else {
-                    let _ = self.audio.restart_current();
+                    if self.audio.is_finished() {
+                        self.audio.stop();
+                    }
+                } else if self.audio.restart_current() {
                     self.seq_clock_secs = 0.0;
+                } else {
+                    self.audio.stop();
                 }
             }
         }
@@ -1482,6 +1546,22 @@ impl ApplicationHandler<UserEvent> for App {
         if !dancer_active && !self.panel_visible {
             self.effective_fps = 0.0;
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_secs(1)));
+            return;
+        }
+
+        // 人偶暂停/隐藏且仅面板展开时：不再以 60 FPS 空转重绘人偶与面板，仅 2 Hz 刷新遥测（鼠标/键盘输入仍即时重绘）
+        if !dancer_active {
+            self.effective_fps = 0.0;
+            let idle_interval = Duration::from_millis(500);
+            if now.duration_since(self.last_idle_panel_redraw_at) >= idle_interval {
+                self.last_idle_panel_redraw_at = now;
+                if let Some(p) = &self.panel {
+                    p.window.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                self.last_idle_panel_redraw_at + idle_interval,
+            ));
             return;
         }
 

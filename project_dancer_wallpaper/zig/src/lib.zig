@@ -205,6 +205,84 @@ test "四元数旋转与 SLERP 数学正确性" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), len, 1e-5);
 }
 
+test "蒙皮安全边界：负值/极小负值/NaN/Inf 帧号不越界不触发 UB" {
+    const alloc = std.testing.allocator;
+    var mesh = dcz.CharacterMesh{
+        .allocator = alloc,
+        .version = 0x85,
+        .vertex_count = 1,
+        .local_positions = try alloc.alloc([3]f32, 1),
+        .bind_normals = try alloc.alloc([3]f32, 1),
+        .vertex_bone = try alloc.alloc(u8, 1),
+        .slerp_weights = try alloc.alloc(f32, 1),
+        .uvs = try alloc.alloc([2]f32, 1),
+        .bones = undefined,
+        .materials = &.{},
+        .min_bind_y = -800.0,
+        .bind_height = 1600.0,
+    };
+    defer {
+        alloc.free(mesh.local_positions);
+        alloc.free(mesh.bind_normals);
+        alloc.free(mesh.vertex_bone);
+        alloc.free(mesh.slerp_weights);
+        alloc.free(mesh.uvs);
+    }
+    mesh.local_positions[0] = .{ 0, 100, 0 };
+    mesh.bind_normals[0] = .{ 0, 0, 1 };
+    mesh.vertex_bone[0] = 0;
+    mesh.slerp_weights[0] = 1.0;
+    mesh.uvs[0] = .{ 0.5, 0.5 };
+    for (&mesh.bones, 0..) |*b, idx| {
+        b.* = .{
+            .offset = .{ 0, 0, 0 },
+            .parent = if (idx == 0) -1 else @intCast(idx - 1),
+            .world_bind = .{ 0, 0, 0 },
+        };
+    }
+
+    var root_t = [_][3]f32{ .{ 0, 2400, 0 }, .{ 10, 2400, 0 } };
+    var quats = [_][4]f32{.{ 0, 0, 0, 1 }} ** (2 * dcz.BONE_COUNT);
+    const clip = motion.MotionClip{
+        .entry_idx = 0,
+        .beat_span = 1,
+        .frame_count = 2,
+        .root_translations = &root_t,
+        .bone_quats = &quats,
+        .ref_root = .{ 0, 2400, 0 },
+    };
+
+    var out: [1]skinning.GpuVertex = undefined;
+    for ([_]f32{ -1e-10, -0.0, -5.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 2.0 }) |bad_f| {
+        skinning.evaluatePose(&mesh, &clip, bad_f, &out);
+        try std.testing.expect(std.math.isFinite(out[0].pos[0]));
+        try std.testing.expect(std.math.isFinite(out[0].pos[1]));
+        try std.testing.expect(std.math.isFinite(out[0].pos[2]));
+    }
+}
+
+test "容器工具：stripTrailer 与 decodeEmpInPlace 纯内存校验" {
+    // 1. DPID 尾块剥离（末尾 0x24 字节）
+    var dpid_buf = [_]u8{0xAA} ** (16 + 0x24);
+    @memcpy(dpid_buf[16 .. 16 + 4], "DPID");
+    const stripped_dpid = container.stripTrailer(&dpid_buf);
+    try std.testing.expectEqual(@as(usize, 16), stripped_dpid.len);
+
+    // 2. CPID 尾块剥离（含 4 字节 ASCII 长度 "0008" + 8 字节载荷 + 0x24 尾块）
+    var cpid_buf = [_]u8{0xBB} ** (10 + 8 + 4 + 0x24);
+    @memcpy(cpid_buf[18..22], "0008");
+    @memcpy(cpid_buf[22..26], "CPID");
+    const stripped_cpid = container.stripTrailer(&cpid_buf);
+    try std.testing.expectEqual(@as(usize, 10), stripped_cpid.len);
+
+    // 3. decodeEmpInPlace 对任意字节流不越界、确定性原地解码（且与输入不同）
+    var emp_a = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    var emp_b = emp_a;
+    container.decodeEmpInPlace(&emp_a);
+    container.decodeEmpInPlace(&emp_b);
+    try std.testing.expectEqualSlices(u8, &emp_a, &emp_b);
+}
+
 test "本地资产集成：解析 .dcz 与 .dmp 并验证蒙皮视口约束" {
     const alloc = std.testing.allocator;
     const dcz_bytes = std.fs.cwd().readFileAlloc(

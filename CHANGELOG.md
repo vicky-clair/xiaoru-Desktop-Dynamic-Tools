@@ -2,6 +2,16 @@
 
 All notable changes to **Xiaoru Desktop Dynamic Tools** are documented in this file.
 
+## [0.6.0] - 2026-12-29
+
+### Fixed & Hardened (EGM Mode B `M0` + `M1` + `M2`)
+- **Zig 内核与图像安全**：拒绝 `.dcz` 中自引用/前向父骨骼索引杜绝栈未初始化读 UB；`skinning::evaluatePose` 校验 `isFinite` 并限幅帧索引消除负值/`NaN`/`Inf` 越界；`dcz.zig` `uv2_count` 扩宽为 `usize` 与 `wallpaper.rs` WIC 缓冲 `checked_mul` + 尺寸上限防止 `u32` 溢出。
+- **动态视频壁纸极端稳定性**：新增 `HwndGuard` 并在 `SetSource` 前构造 `VideoSlot`，坏视频错误路径自动 `Shutdown + DestroyWindow` 杜绝黑屏孤儿窗口；优先检测 Win11 24H2 `Progman` 子窗口布局；`can_reuse` 校验 `IsWindow` 并支持 `explorer.exe` 重启自动恢复挂载；`OnceLock` 保留初始化错误；监听 `MF_MEDIA_ENGINE_EVENT_ERROR` 与重试上限消除 60 Hz 空转轮询。
+- **主循环性能与防抖**：拖动人偶/滚轮/滑块写 `config.json` 改为 400 ms 防抖落盘并过滤 Windows 最小化哨兵坐标（`≤ -30000`）；异步壁纸扫描引入单调递增 `wallpaper_scan_gen` 防止过期结果回写；人偶暂停且仅面板展开时彻底消除 60 FPS 空转重绘（降至 2 Hz 遥测刷新）。
+- **音频与多屏 COM 健壮性**：WASAPI 设备在拔插耳机/系统休眠唤醒失效时自动重建一次，`.wav/.flac/.ogg/.m4a` 改为 `BufReader<File>` 流式解码，`stop()` 释放音频流，消除播放失败 1 Hz 无限重试；`wallpaper.rs` 新增 RAII `ComGuard` 严格配平 `CoInitializeEx/CoUninitialize`；`PrimaryOnly` 按 `(0, 0)` 原点精确定位主屏，混合静/动态多屏按精确矩形分发；纯图片目录不再误过滤合法 `preview.jpg`。
+- **配置与渲染容错**：`AppConfig::sanitize()` 限幅全部数值字段并校验启动坐标处于活跃显示器内；`LayeredPresenter::resize` 改为原子 DIB 替换；`panel.rs` 消除未校验表面数组下标。
+- **构建、诊断与 CI 加固**：`build.rs` 将 Zig 产物与缓存迁入 Cargo `OUT_DIR`、校验 Zig `0.15.x`、Release 模式下资源清单嵌入失败直接中断；新增零依赖受限诊断日志 `last_run.log`（上限 256 KB）；补齐 Zig 与 Rust 纯内存合成 CI 单元测试及 `cargo fmt --check`；补齐 EGM 治理文档体系与 `AGENTS.md`。
+
 ## [0.5.3] - 2026-11-30
 
 ### Fixed

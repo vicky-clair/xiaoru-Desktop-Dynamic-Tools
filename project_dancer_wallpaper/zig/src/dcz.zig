@@ -164,9 +164,9 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         if (uv1_count % 2 == 1) _ = try c.readF32();
     }
 
-    // 跳过第二套辅助 UV 通道
+    // 跳过第二套辅助 UV 通道（先扩宽为 usize 避免 u32 乘法溢出）
     const uv2_count = try c.readU32();
-    try c.skip(if (ver < 0x81) uv2_count else uv2_count * 4);
+    try c.skip(if (ver < 0x81) @as(usize, uv2_count) else @as(usize, uv2_count) * 4);
 
     // 4. 读取多材质子网格定义与三角形索引
     const mat_count = try c.readU16();
@@ -219,7 +219,8 @@ pub fn parseDcz(allocator: std.mem.Allocator, raw_file: []const u8) !CharacterMe
         const oz = try c.readI16();
         const parent_u16 = try c.readU16();
         if (bi < BONE_COUNT) {
-            const p: i16 = if (parent_u16 == 0xFFFF or parent_u16 >= BONE_COUNT) -1 else @intCast(parent_u16);
+            // 严格强制拓扑父子顺序（parent < bi），拒绝自引用或前向父骨骼索引以杜绝未初始化栈读取
+            const p: i16 = if (parent_u16 == 0xFFFF or parent_u16 >= bi or parent_u16 >= BONE_COUNT) -1 else @intCast(parent_u16);
             bones[bi].offset = .{ @floatFromInt(ox), @floatFromInt(oy), @floatFromInt(oz) };
             bones[bi].parent = p;
         }

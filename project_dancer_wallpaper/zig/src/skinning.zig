@@ -109,11 +109,12 @@ pub fn evaluatePose(
             for (&local_q) |*q| q.* = qIdentity();
         } else {
             const fc_f: f32 = @floatFromInt(clip.frame_count);
-            var wrapped = @mod(frame_f, fc_f);
-            if (wrapped < 0.0) wrapped += fc_f;
-            const f0: usize = @intFromFloat(@floor(wrapped));
+            const safe_f: f32 = if (std.math.isFinite(frame_f)) frame_f else 0.0;
+            var wrapped = @mod(safe_f, fc_f);
+            if (wrapped < 0.0 or wrapped >= fc_f) wrapped = 0.0;
+            const f0: usize = @min(@as(usize, @intFromFloat(@floor(wrapped))), clip.frame_count - 1);
             const f1: usize = (f0 + 1) % clip.frame_count;
-            const alpha = wrapped - @floor(wrapped);
+            const alpha = std.math.clamp(wrapped - @floor(wrapped), 0.0, 1.0);
 
             const r0 = clip.root_translations[f0];
             const r1 = clip.root_translations[f1];

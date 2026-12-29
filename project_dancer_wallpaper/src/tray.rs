@@ -17,7 +17,7 @@ pub enum UserEvent {
     WallpaperNext,
     WallpaperPrev,
     ToggleSlideshow,
-    WallpaperLibraryScanned(Vec<PathBuf>),
+    WallpaperLibraryScanned(u64, Vec<PathBuf>),
     ImportCharacter,
     ImportMotion,
     ImportSequence,

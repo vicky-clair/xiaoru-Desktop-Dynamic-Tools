@@ -136,12 +136,13 @@ impl AppConfig {
         Self::data_dir().join("config.json")
     }
 
-    /// 加载配置文件，返回 `(配置实例, 是否为首次运行)`。
+    /// 加载配置文件，返回 `(已清洗的配置实例, 是否为首次运行)`。
     pub fn load() -> (Self, bool) {
         let p = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&p)
             && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
         {
+            cfg.sanitize();
             if cfg.current_wallpaper.is_none() {
                 cfg.current_wallpaper = get_current_os_wallpaper();
             }
@@ -154,27 +155,50 @@ impl AppConfig {
         (cfg, true)
     }
 
-    /// 将当前配置以格式化 JSON **原子写入**磁盘（先写 `.tmp` 再 rename，避免断电或崩溃损坏配置）。
-    pub fn save(&self) -> Result<(), String> {
+    /// 清洗并限幅反序列化后的配置字段，防止损坏或手工误改 `config.json` 导致异常缩放/越界坐标。
+    pub fn sanitize(&mut self) {
+        let finite_or = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        self.dancer_scale = finite_or(self.dancer_scale, 1.0).clamp(0.5, 2.0);
+        self.dancer_opacity = finite_or(self.dancer_opacity, 1.0).clamp(0.25, 1.0);
+        self.dancer_yaw_deg = finite_or(self.dancer_yaw_deg, 0.0).clamp(-180.0, 180.0);
+        self.target_fps = self.target_fps.clamp(15, 60);
+        self.speed_multiplier = finite_or(self.speed_multiplier, 1.0).clamp(0.25, 2.0);
+        self.music_volume = finite_or(self.music_volume, 0.65).clamp(0.0, 1.0);
+        self.slideshow_interval_secs = self.slideshow_interval_secs.max(10);
+        if let Some((x, y)) = self.dancer_pos
+            && (x <= -30000 || y <= -30000)
+        {
+            self.dancer_pos = None;
+        }
+    }
+
+    /// 将当前配置以格式化 JSON **原子写入**指定路径（先写 `.tmp` 再 rename）。
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         let json =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
-        let path = Self::config_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, &json).map_err(|e| format!("写入临时配置失败: {e}"))?;
-        std::fs::rename(&tmp, &path).or_else(|_| {
+        std::fs::rename(&tmp, path).or_else(|_| {
             // 极端情况下跨卷或杀软短暂占用时回退直接写盘，并清理临时文件
             let _ = std::fs::remove_file(&tmp);
-            std::fs::write(&path, &json).map_err(|e| format!("写入配置文件失败: {e}"))
+            std::fs::write(path, &json).map_err(|e| format!("写入配置文件失败: {e}"))
         })
     }
 
-    /// 记录最近应用的壁纸路径并去重保留最新 8 条。
+    /// 将当前配置以格式化 JSON **原子写入**磁盘（先写 `.tmp` 再 rename，避免断电或崩溃损坏配置）。
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to_path(&Self::config_path())
+    }
+
+    /// 记录最近应用的壁纸路径并按大小写无关去重保留最新 8 条。
     pub fn push_wallpaper_history(&mut self, path: PathBuf) -> Result<(), String> {
+        let key = path.to_string_lossy().to_ascii_lowercase();
         self.current_wallpaper = Some(path.clone());
-        self.wallpaper_history.retain(|p| p != &path);
+        self.wallpaper_history
+            .retain(|p| p.to_string_lossy().to_ascii_lowercase() != key);
         self.wallpaper_history.insert(0, path);
         self.wallpaper_history.truncate(8);
         self.save()
@@ -219,6 +243,34 @@ impl AppConfig {
         } else {
             Ok(false)
         }
+    }
+}
+
+/// 将一条诊断错误日志追加写入本地受限日志文件（`%APPDATA%\...\config\last_run.log`，上限 256 KB）。
+/// 零额外依赖，便于在 `windows_subsystem = "windows"` 无控制台模式下排查偶发 COM/音频/GPU 异常。
+pub fn append_diag_log(msg: &str) {
+    let path = AppConfig::data_dir().join("last_run.log");
+    append_diag_log_to_path(&path, msg);
+}
+
+fn append_diag_log_to_path(path: &Path, msg: &str) {
+    use std::io::Write;
+    const MAX_LOG_BYTES: u64 = 256 * 1024;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let _ = std::fs::write(path, b"");
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
     }
 }
 
@@ -613,6 +665,46 @@ fn collect_assets_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_config_sanitize_and_atomic_save_roundtrip() {
+        let mut cfg = AppConfig {
+            dancer_scale: 99.0,
+            dancer_opacity: f32::NAN,
+            dancer_yaw_deg: -999.0,
+            target_fps: 500,
+            speed_multiplier: 0.0,
+            music_volume: -1.0,
+            slideshow_interval_secs: 1,
+            dancer_pos: Some((-32000, -32000)),
+            ..AppConfig::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.dancer_scale, 2.0);
+        assert_eq!(cfg.dancer_opacity, 1.0);
+        assert_eq!(cfg.dancer_yaw_deg, -180.0);
+        assert_eq!(cfg.target_fps, 60);
+        assert_eq!(cfg.speed_multiplier, 0.25);
+        assert_eq!(cfg.music_volume, 0.0);
+        assert_eq!(cfg.slideshow_interval_secs, 10);
+        assert_eq!(cfg.dancer_pos, None);
+
+        let tmp = std::env::temp_dir().join("xddt_config_atomic_test.json");
+        let _ = std::fs::remove_file(&tmp);
+        cfg.save_to_path(&tmp).expect("原子写盘应成功");
+        let loaded: AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.dancer_scale, 2.0);
+        assert_eq!(loaded.target_fps, 60);
+
+        let log_path = std::env::temp_dir().join("xddt_diag_log_test.log");
+        let _ = std::fs::remove_file(&log_path);
+        append_diag_log_to_path(&log_path, "test error entry");
+        let log_content = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        assert!(log_content.contains("test error entry"));
+    }
 
     #[test]
     fn catalog_filters_prop_dcz_and_prioritizes_full_songs() {

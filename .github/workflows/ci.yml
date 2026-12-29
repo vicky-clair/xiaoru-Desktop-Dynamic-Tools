@@ -24,11 +24,15 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Run Zig core tests
         working-directory: project_dancer_wallpaper/zig
         run: zig build test
+
+      - name: Check Rust formatting
+        working-directory: project_dancer_wallpaper
+        run: cargo fmt --check
 
       - name: Run Rust clippy (-D warnings)
         working-directory: project_dancer_wallpaper

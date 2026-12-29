@@ -290,8 +290,10 @@ impl DancerRenderer {
         self.depth_view = depth_view;
         self.readback_buf = readback_buf;
         self.padded_bytes_per_row = padded_bytes_per_row;
-        if let Some(p) = &mut self.presenter {
-            let _ = p.resize(w, h);
+        if let Some(p) = &mut self.presenter
+            && let Err(e) = p.resize(w, h)
+        {
+            eprintln!("LayeredPresenter 调整尺寸失败 ({w}x{h}): {e}");
         }
     }
 

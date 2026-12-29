@@ -4,7 +4,7 @@
 
 use crate::ffi::decode_emp_inplace;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
-use std::io::Cursor;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
 /// 轻量级音频播放器：延迟初始化系统音频设备，无音频设备时优雅报错而不崩溃。
@@ -41,7 +41,7 @@ impl AudioPlayer {
         }
     }
 
-    /// 延迟初始化默认系统 WASAPI 音频输出设备。
+    /// 延迟初始化默认系统 WASAPI 音频输出设备（支持设备掉线后按需重建）。
     fn ensure_device(&mut self) -> Result<&OutputStreamHandle, String> {
         if self.stream_handle.is_none() {
             let (stream, handle) =
@@ -54,37 +54,76 @@ impl AudioPlayer {
             .ok_or_else(|| "音频输出句柄不可用".to_string())
     }
 
-    /// 加载并播放指定音频文件（若为 `.emp` 则先在内存中执行原地解密），返回音轨总时长（秒）。
+    /// 创建播放轨；若缓存的 WASAPI 设备因拔插耳机或休眠唤醒失效，自动释放并重建一次设备流。
+    fn create_sink_with_recovery(&mut self) -> Result<Sink, String> {
+        let handle = self.ensure_device()?;
+        match Sink::try_new(handle) {
+            Ok(sink) => Ok(sink),
+            Err(_) => {
+                self._stream = None;
+                self.stream_handle = None;
+                let fresh = self.ensure_device()?;
+                Sink::try_new(fresh).map_err(|e| format!("创建音频播放轨失败: {e}"))
+            }
+        }
+    }
+
+    /// 加载并播放指定音频文件，返回音轨总时长（秒）。
+    /// - `.emp` 需原地解密、`.mp3` 需精确帧时长扫描，读入内存缓冲；
+    /// - `.wav/.flac/.ogg/.m4a` 直接通过 `BufReader<File>` 流式解码，不将整首大音频钉驻内存。
     pub fn play_file(&mut self, path: &Path) -> Result<Option<f32>, String> {
-        let mut bytes = std::fs::read(path).map_err(|e| format!("读取音频文件失败: {e}"))?;
-        let is_emp = path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("emp"));
-        if is_emp {
-            decode_emp_inplace(&mut bytes);
-        }
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-        // 预先使用 MPEG 帧扫描器估算 MP3/EMP 精确时长，弥补无 Xing 头时解码器返回 None 的不足
-        let mp3_fallback_dur = estimate_mp3_duration_secs(&bytes);
-        let source = Decoder::new(Cursor::new(bytes))
-            .map_err(|e| format!("解码音频失败 ({}): {e}", path.display()))?;
-        let duration_secs = source
-            .total_duration()
-            .map(|d| d.as_secs_f32())
-            .filter(|&d| d > 0.5)
-            .or(mp3_fallback_dur);
-
-        if let Some(old) = self.sink.take() {
-            old.stop();
-        }
-        let handle = self.ensure_device()?;
-        let sink = Sink::try_new(handle).map_err(|e| format!("创建音频播放轨失败: {e}"))?;
-        sink.set_volume(if self.muted { 0.0 } else { self.volume });
-        sink.append(source);
-        if self.paused {
-            sink.pause();
-        }
+        let (duration_secs, sink) = if ext == "emp" || ext == "mp3" {
+            let mut bytes = std::fs::read(path).map_err(|e| format!("读取音频文件失败: {e}"))?;
+            if ext == "emp" {
+                decode_emp_inplace(&mut bytes);
+            }
+            let mp3_fallback_dur = estimate_mp3_duration_secs(&bytes);
+            let source = Decoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("解码音频失败 ({}): {e}", path.display()))?;
+            let dur = source
+                .total_duration()
+                .map(|d| d.as_secs_f32())
+                .filter(|&d| d > 0.5)
+                .or(mp3_fallback_dur);
+            if let Some(old) = self.sink.take() {
+                old.stop();
+            }
+            self.current_path = None;
+            self.duration_secs = None;
+            let sink = self.create_sink_with_recovery()?;
+            sink.set_volume(if self.muted { 0.0 } else { self.volume });
+            sink.append(source);
+            if self.paused {
+                sink.pause();
+            }
+            (dur, sink)
+        } else {
+            let file = std::fs::File::open(path).map_err(|e| format!("打开音频文件失败: {e}"))?;
+            let source = Decoder::new(BufReader::new(file))
+                .map_err(|e| format!("解码音频失败 ({}): {e}", path.display()))?;
+            let dur = source
+                .total_duration()
+                .map(|d| d.as_secs_f32())
+                .filter(|&d| d > 0.5);
+            if let Some(old) = self.sink.take() {
+                old.stop();
+            }
+            self.current_path = None;
+            self.duration_secs = None;
+            let sink = self.create_sink_with_recovery()?;
+            sink.set_volume(if self.muted { 0.0 } else { self.volume });
+            sink.append(source);
+            if self.paused {
+                sink.pause();
+            }
+            (dur, sink)
+        };
 
         self.sink = Some(sink);
         self.current_path = Some(path.to_path_buf());
@@ -101,11 +140,13 @@ impl AudioPlayer {
         }
     }
 
-    /// 立即停止播放并清空当前曲目状态。
+    /// 立即停止播放、清空曲目状态并释放 WASAPI 音频输出流，彻底避免闲置占用音频会话。
     pub fn stop(&mut self) {
         if let Some(s) = self.sink.take() {
             s.stop();
         }
+        self.stream_handle = None;
+        self._stream = None;
         self.current_path = None;
         self.duration_secs = None;
     }
@@ -314,4 +355,20 @@ fn parse_mpeg_frame_header(h: &[u8]) -> Option<(usize, u32, u32)> {
     };
 
     (frame_len >= 4).then_some((frame_len, samples, sr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_mp3_duration_handles_empty_and_invalid_inputs() {
+        assert_eq!(estimate_mp3_duration_secs(&[]), None);
+        assert_eq!(estimate_mp3_duration_secs(&[0u8; 32]), None);
+        // 仅含 ID3v2 头部但无音频帧时应安全返回 None
+        let mut id3_only = vec![0u8; 20];
+        id3_only[0..3].copy_from_slice(b"ID3");
+        id3_only[9] = 10;
+        assert_eq!(estimate_mp3_duration_secs(&id3_only), None);
+    }
 }

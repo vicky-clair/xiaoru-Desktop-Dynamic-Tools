@@ -248,6 +248,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn synthetic_cfg_filters_props_and_detects_valid_dancer() {
+        let tmp = std::env::temp_dir().join("xddt_synthetic_cfg_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 200 字节道具模型 (<4KB) 与 5000 字节人偶模型 (>=4KB)
+        std::fs::write(tmp.join("poster.dcz"), vec![0u8; 200]).unwrap();
+        std::fs::write(tmp.join("hero.dcz"), vec![0u8; 5000]).unwrap();
+
+        let prop_only_cfg = tmp.join("prop_only.cfg");
+        std::fs::write(&prop_only_cfg, "poster.dcz 0 0 0\n").unwrap();
+        assert!(
+            !cfg_has_valid_dancer(&prop_only_cfg),
+            "仅包含 <4KB 道具的 .cfg 不应被识别为有效人偶组合"
+        );
+
+        let valid_cfg = tmp.join("valid_group.cfg");
+        std::fs::write(&valid_cfg, "poster.dcz 0 0 0\nhero.dcz 100 0 0\n").unwrap();
+        assert!(
+            cfg_has_valid_dancer(&valid_cfg),
+            "包含 >=4KB 模型的 .cfg 应被识别为有效人偶组合"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn parse_real_cfg_formations() {
         let chars_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -255,6 +282,7 @@ mod tests {
             .join("importable_assets")
             .join("Characters");
         if !chars_root.exists() {
+            eprintln!("[skip] parse_real_cfg_formations: importable_assets not present");
             return;
         }
 

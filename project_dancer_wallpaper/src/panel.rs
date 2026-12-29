@@ -1,7 +1,7 @@
 //! 精简三标签页系统托盘控制面板（`egui` + `wgpu`）。
 //! - 原生支持 **简体中文 / English / 日本語** 实时切换（自动加载微软雅黑 + 日文 Yu Gothic 回退字体）；
 //! - 原生支持 **深色 (黑) / 浅色 (白)** 主题实时切换；
-//! - 已移除壁纸大图预览解码以大幅降低内存占用，界面按「壁纸」「人偶与音乐」「设置」三页精简排布。
+//! - 已移除壁纸大图预览解码以大幅降低内存占用，界面按「人偶与音乐」「壁纸」「设置」三页精简排布。
 
 use crate::i18n::{Tr, UiLang, UiTheme, tr};
 use crate::renderer::GpuContext;
@@ -144,7 +144,13 @@ impl TrayPanel {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "显卡表面未返回任何可用像素格式".to_string())?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| "显卡表面未返回任何可用 Alpha 模式".to_string())?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -152,7 +158,7 @@ impl TrayPanel {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };

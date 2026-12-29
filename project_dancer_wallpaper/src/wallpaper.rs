@@ -10,12 +10,14 @@ use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
     DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL, DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH,
@@ -140,7 +142,33 @@ pub fn is_supported_wallpaper(path: &Path) -> bool {
     is_supported_image(path) || is_video_wallpaper(path)
 }
 
-/// 判断图片是否为动态壁纸目录附带的低清缩略图（如 `iTop Easy Desktop` 的 `thumb_img.webp`）。
+/// 作用域 COM STA 初始化守卫：仅当 `CoInitializeEx` 返回 `S_OK`/`S_FALSE` 时在离开作用域自动调用 `CoUninitialize`，
+/// 保证长时运行下 COM 引用计数严格配平。
+struct ComGuard(bool);
+
+impl ComGuard {
+    unsafe fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// 判断图片是否为明确命名的动态壁纸附带缩略图（如 `iTop Easy Desktop` 的 `thumb_img.webp`）。
+fn is_explicit_thumb_img(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("thumb_img"))
+}
+
+/// 判断图片是否为动态壁纸目录附带的低清缩略图。
 fn is_video_companion_thumbnail(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
@@ -185,15 +213,16 @@ pub fn scan_wallpaper_sources(folders: &[PathBuf], files: &[PathBuf]) -> Vec<Pat
                 dir_files.push(p);
             }
         }
-        let non_thumb_count = dir_files
+        let non_thumb_img_count = dir_files
             .iter()
-            .filter(|p| !is_video_companion_thumbnail(p))
+            .filter(|p| !is_explicit_thumb_img(p))
             .count();
         for p in dir_files {
-            if (has_video || non_thumb_count > 0)
-                && is_supported_image(&p)
-                && is_video_companion_thumbnail(&p)
-            {
+            // 仅在目录含视频时跳过 thumb/preview 伴生缩略图；纯图片目录仅跳过明确的 thumb_img.* 缩略图，不误删用户正常 preview.jpg
+            let skip_thumb = is_supported_image(&p)
+                && ((has_video && is_video_companion_thumbnail(&p))
+                    || (!has_video && non_thumb_img_count > 0 && is_explicit_thumb_img(&p)));
+            if skip_thumb {
                 continue;
             }
             let key = p.to_string_lossy().to_ascii_lowercase();
@@ -459,7 +488,7 @@ fn prepare_native_wallpaper(
 /// 通过 Windows 原生 WIC（Windows Imaging Component）解码 `.heic / .heif / .avif` 等系统支持的图片格式。
 fn decode_via_windows_wic_to_png(src: &Path, dst_png: &Path) -> Result<(), String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard::init_sta();
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)
                 .map_err(|e| format!("初始化 Windows WIC 图像组件失败: {e}"))?;
@@ -493,8 +522,16 @@ fn decode_via_windows_wic_to_png(src: &Path, dst_png: &Path) -> Result<(), Strin
                 WICBitmapPaletteTypeCustom,
             )
             .map_err(|e| format!("转换图像格式失败: {e}"))?;
-        let stride = w * 4;
-        let mut buf = vec![0u8; (stride * h) as usize];
+        if w == 0 || h == 0 || w > 32768 || h > 32768 {
+            return Err(format!("图片尺寸超出安全范围: {w}x{h}"));
+        }
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| "图像步长计算溢出".to_string())?;
+        let total_bytes = (stride as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| "图像像素缓冲区大小溢出".to_string())?;
+        let mut buf = vec![0u8; total_bytes];
         converter
             .CopyPixels(std::ptr::null(), stride, &mut buf)
             .map_err(|e| format!("读取图像像素失败: {e}"))?;
@@ -510,7 +547,7 @@ fn decode_via_windows_wic_to_png(src: &Path, dst_png: &Path) -> Result<(), Strin
 /// 读取当前主显示器生效的壁纸路径（通过官方 `IDesktopWallpaper` COM 接口）。
 pub fn get_current_os_wallpaper() -> Option<PathBuf> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard::init_sta();
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).ok()?;
         let pw = dw.GetWallpaper(PCWSTR::null()).ok()?;
         let s = pw.to_string().ok();
@@ -520,15 +557,15 @@ pub fn get_current_os_wallpaper() -> Option<PathBuf> {
     }
 }
 
-/// 枚举 `IDesktopWallpaper` 中当前实际连接并处于活动状态的显示器设备路径列表
+/// 枚举 `IDesktopWallpaper` 中当前实际连接并处于活动状态的 `(设备路径, 屏幕矩形)` 列表
 /// （自动跳过已断开/无有效矩形的历史幽灵显示器条目，避免每屏独立壁纸错配）。
-unsafe fn collect_active_monitor_ids(dw: &IDesktopWallpaper) -> Vec<windows::core::PWSTR> {
+unsafe fn collect_active_monitors(dw: &IDesktopWallpaper) -> Vec<(windows::core::PWSTR, RECT)> {
     let total = unsafe { dw.GetMonitorDevicePathCount().unwrap_or(0) };
     let mut active = Vec::new();
     for i in 0..total {
         if let Ok(mon_id) = unsafe { dw.GetMonitorDevicePathAt(i) } {
-            if unsafe { dw.GetMonitorRECT(PCWSTR(mon_id.0)).is_ok() } {
-                active.push(mon_id);
+            if let Ok(rect) = unsafe { dw.GetMonitorRECT(PCWSTR(mon_id.0)) } {
+                active.push((mon_id, rect));
             } else {
                 unsafe { CoTaskMemFree(Some(mon_id.0 as *const c_void)) };
             }
@@ -540,13 +577,13 @@ unsafe fn collect_active_monitor_ids(dw: &IDesktopWallpaper) -> Vec<windows::cor
 /// 查询当前系统通过 `IDesktopWallpaper` 可见的活跃显示器数量。
 pub fn desktop_monitor_count() -> usize {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard::init_sta();
         if let Ok(dw) =
             CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
         {
-            let ids = collect_active_monitor_ids(&dw);
-            let cnt = ids.len();
-            for id in ids {
+            let mons = collect_active_monitors(&dw);
+            let cnt = mons.len();
+            for (id, _) in mons {
                 CoTaskMemFree(Some(id.0 as *const c_void));
             }
             if cnt > 0 {
@@ -555,6 +592,57 @@ pub fn desktop_monitor_count() -> usize {
         }
     }
     1
+}
+
+/// 显示器绝对屏幕矩形 `(left, top, right, bottom)`。
+pub type MonitorRect = (i32, i32, i32, i32);
+
+/// 按精确屏幕像素矩形 `(left, top, right, bottom)` 将静态壁纸精准应用到对应显示器（用于混合静/动态多屏轮播）。
+pub fn apply_static_wallpapers_to_rects(
+    assignments: &[(MonitorRect, PathBuf)],
+    fit: WallpaperFit,
+    cache_dir: &Path,
+) -> Result<(), String> {
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let effective_fit = if fit == WallpaperFit::Span {
+        WallpaperFit::Fill
+    } else {
+        fit
+    };
+    unsafe {
+        let _com = ComGuard::init_sta();
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)
+            .map_err(|e| format!("初始化 IDesktopWallpaper 失败: {e}"))?;
+        let _ = dw.SetPosition(effective_fit.to_com_position());
+        let active = collect_active_monitors(&dw);
+        let mut last_err: Option<String> = None;
+        for (slot_idx, &((l, t, r, b), ref path)) in assignments.iter().enumerate() {
+            let target = active
+                .iter()
+                .find(|(_, rc)| rc.left == l && rc.top == t && rc.right == r && rc.bottom == b)
+                .or_else(|| active.get(slot_idx % active.len().max(1)));
+            if let Some((mon_id, _)) = target {
+                match prepare_native_wallpaper(path, cache_dir, slot_idx) {
+                    Ok(native) => {
+                        let wide = to_wide_null(native.as_os_str());
+                        if let Err(e) = dw.SetWallpaper(PCWSTR(mon_id.0), PCWSTR(wide.as_ptr())) {
+                            last_err = Some(format!("设置显示器静态壁纸失败: {e}"));
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+        for (id, _) in active {
+            CoTaskMemFree(Some(id.0 as *const c_void));
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// 应用壁纸至单屏或多显示器（优先使用官方 `IDesktopWallpaper` COM 接口，无注册表侵入）。
@@ -578,7 +666,7 @@ pub fn apply_os_wallpapers(
     };
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard::init_sta();
         if let Ok(dw) =
             CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
         {
@@ -593,10 +681,16 @@ pub fn apply_os_wallpapers(
                 MonitorWallpaperMode::PrimaryOnly => {
                     let native = prepare_native_wallpaper(first, cache_dir, 0)?;
                     let wide = to_wide_null(native.as_os_str());
-                    let active_ids = collect_active_monitor_ids(&dw);
-                    if let Some(first_id) = active_ids.first() {
-                        let res = dw.SetWallpaper(PCWSTR(first_id.0), PCWSTR(wide.as_ptr()));
-                        for id in active_ids {
+                    let active = collect_active_monitors(&dw);
+                    // 按 Win32 主屏原点 (0, 0) 精确定位主显示器，而非盲目假设下标 0
+                    let primary_id = active
+                        .iter()
+                        .find(|(_, rc)| rc.left == 0 && rc.top == 0)
+                        .or_else(|| active.first())
+                        .map(|(id, _)| *id);
+                    if let Some(pid) = primary_id {
+                        let res = dw.SetWallpaper(PCWSTR(pid.0), PCWSTR(wide.as_ptr()));
+                        for (id, _) in active {
                             CoTaskMemFree(Some(id.0 as *const c_void));
                         }
                         res.map_err(|e| format!("设置主屏壁纸失败: {e}"))?;
@@ -606,15 +700,15 @@ pub fn apply_os_wallpapers(
                     }
                 }
                 MonitorWallpaperMode::PerMonitor => {
-                    let active_ids = collect_active_monitor_ids(&dw);
-                    if active_ids.is_empty() {
+                    let active = collect_active_monitors(&dw);
+                    if active.is_empty() {
                         let native = prepare_native_wallpaper(first, cache_dir, 0)?;
                         let wide = to_wide_null(native.as_os_str());
                         dw.SetWallpaper(PCWSTR::null(), PCWSTR(wide.as_ptr()))
                             .map_err(|e| format!("设置桌面壁纸失败: {e}"))?;
                     } else {
                         let mut last_err: Option<String> = None;
-                        for (i, mon_id) in active_ids.iter().enumerate() {
+                        for (i, (mon_id, _)) in active.iter().enumerate() {
                             let src = &image_paths[i % image_paths.len()];
                             match prepare_native_wallpaper(src, cache_dir, i) {
                                 Ok(native) => {
@@ -629,7 +723,7 @@ pub fn apply_os_wallpapers(
                                 Err(e) => last_err = Some(e),
                             }
                         }
-                        for id in active_ids {
+                        for (id, _) in active {
                             CoTaskMemFree(Some(id.0 as *const c_void));
                         }
                         if let Some(e) = last_err {
@@ -706,17 +800,20 @@ mod tests {
         std::fs::write(live_dir.join("ITEM1_base.mp4"), b"dummy").unwrap();
         std::fs::write(live_dir.join("thumb_img.webp"), b"thumb").unwrap();
         std::fs::write(tmp.join("normal_static.jpg"), b"img").unwrap();
+        // 纯静态图片目录下的合法 preview.jpg 不应被误删
+        std::fs::write(tmp.join("preview.jpg"), b"img2").unwrap();
 
         let scanned = scan_wallpaper_sources(std::slice::from_ref(&tmp), &[]);
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(
             scanned.len(),
-            2,
-            "应包含 1 个 .mp4 + 1 张普通静态图并自动过滤 thumb_img.webp"
+            3,
+            "应包含 1 个 .mp4 + 2 张普通静态图（含 preview.jpg）并过滤视频目录 thumb_img.webp"
         );
         assert!(scanned.iter().any(|p| p.ends_with("ITEM1_base.mp4")));
         assert!(scanned.iter().any(|p| p.ends_with("normal_static.jpg")));
+        assert!(scanned.iter().any(|p| p.ends_with("preview.jpg")));
         assert!(!scanned.iter().any(|p| p.ends_with("thumb_img.webp")));
     }
 }

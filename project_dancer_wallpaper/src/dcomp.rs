@@ -172,8 +172,12 @@ impl LayeredPresenter {
         if self.width == w && self.height == h {
             return Ok(());
         }
-        self.destroy_dib();
+        // 先创建新 DIB 成功后再销毁旧 DIB，确保 GDI 分配失败时原画面不丢失
         let (mem_dc, bitmap, old_obj, bits_ptr) = create_dib(w, h)?;
+        if bits_ptr.is_null() {
+            return Err("创建 DIBSection 返回空像素指针".to_string());
+        }
+        self.destroy_dib();
         self.mem_dc = mem_dc;
         self.bitmap = bitmap;
         self.old_obj = old_obj;
